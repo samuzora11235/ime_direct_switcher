@@ -221,7 +221,27 @@ ActivateKeyboard(klid, langid) {
     }
 }
 
-#1::ActivateKeyboard(EN_US_KLID, 0x0409)
-#2::ActivateTip(0x0804, PINYIN_CLSID, PINYIN_PROFILE)
-#3::ActivateTip(0x0804, WEASEL_CLSID, WEASEL_PROFILE)
-#4::ActivateKeyboard(JP_JP_KLID, 0x0411)
+; TSF activation broadcasts to the desktop. Calling it synchronously inside the
+; hotkey handler can make the foreground window wait on the keyboard hook, which
+; looks like the window freezing. Return from the hotkey first, then switch.
+PendingSwitch := 0
+
+QueueSwitch(fn) {
+    global PendingSwitch
+    PendingSwitch := fn
+    SetTimer(ApplyPendingSwitch, -60)
+}
+
+ApplyPendingSwitch() {
+    global PendingSwitch
+    if !PendingSwitch
+        return
+    fn := PendingSwitch
+    PendingSwitch := 0
+    try fn()
+}
+
+#1::QueueSwitch(() => ActivateKeyboard(EN_US_KLID, 0x0409))
+#2::QueueSwitch(() => ActivateTip(0x0804, PINYIN_CLSID, PINYIN_PROFILE))
+#3::QueueSwitch(() => ActivateTip(0x0804, WEASEL_CLSID, WEASEL_PROFILE))
+#4::QueueSwitch(() => ActivateKeyboard(JP_JP_KLID, 0x0411))
