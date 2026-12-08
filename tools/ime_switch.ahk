@@ -34,6 +34,10 @@
 #Include ime_switch_tsf.ahk
 
 ApplyScript := A_ScriptDir "\ime_switch_apply.ahk"
+AppIconFile := A_ScriptDir "\assets\ime_switch.ico"
+
+if FileExist(AppIconFile)
+    try TraySetIcon(AppIconFile)
 
 ; Runtime state
 gConfig := ""

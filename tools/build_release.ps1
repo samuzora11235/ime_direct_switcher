@@ -87,6 +87,89 @@ function Step([string]$title) {
     Write-Host ("==> " + $title) -ForegroundColor Cyan
 }
 
+# Replace the primary PE icon group (#159, lang 0x0409) of a portable
+# AutoHotkey64.exe copy with a multi-resolution .ico file so Windows Explorer
+# and shortcuts display the custom app icon natively.
+function Set-ExeMainIcon([string]$exePath, [string]$icoPath) {
+    if (-not ("PeIconUpdater" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class PeIconUpdater {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr BeginUpdateResourceW(string pFileName, bool bDeleteExistingResources);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool UpdateResourceW(IntPtr hUpdate, IntPtr lpType, IntPtr lpName, ushort wLanguage, byte[] lpData, uint cbData);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool EndUpdateResourceW(IntPtr hUpdate, bool fDiscard);
+
+    public static void ReplaceGroup159(string exePath, string icoPath) {
+        byte[] ico = File.ReadAllBytes(icoPath);
+        if (ico.Length < 22) throw new Exception("Invalid ICO file");
+        ushort type = BitConverter.ToUInt16(ico, 2);
+        ushort count = BitConverter.ToUInt16(ico, 4);
+        if (type != 1 || count == 0) throw new Exception("Unsupported ICO header");
+
+        const ushort LANG_EN_US = 0x0409;
+        const int BASE_ICON_ID = 101;
+        IntPtr hUpd = BeginUpdateResourceW(exePath, false);
+        if (hUpd == IntPtr.Zero)
+            throw new Exception("BeginUpdateResourceW failed: " + Marshal.GetLastWin32Error());
+
+        bool ok = false;
+        try {
+            using (var grp = new MemoryStream())
+            using (var bw = new BinaryWriter(grp)) {
+                bw.Write((ushort)0);
+                bw.Write((ushort)1);
+                bw.Write(count);
+
+                for (int i = 0; i < count; i++) {
+                    int off = 6 + i * 16;
+                    byte w = ico[off + 0];
+                    byte h = ico[off + 1];
+                    byte colors = ico[off + 2];
+                    byte reserved = ico[off + 3];
+                    ushort planes = BitConverter.ToUInt16(ico, off + 4);
+                    ushort bpp = BitConverter.ToUInt16(ico, off + 6);
+                    uint bytesInRes = BitConverter.ToUInt32(ico, off + 8);
+                    uint imgOffset = BitConverter.ToUInt32(ico, off + 12);
+
+                    byte[] imgBytes = new byte[bytesInRes];
+                    Buffer.BlockCopy(ico, (int)imgOffset, imgBytes, 0, (int)bytesInRes);
+                    ushort iconId = (ushort)(BASE_ICON_ID + i);
+
+                    if (!UpdateResourceW(hUpd, (IntPtr)3, (IntPtr)iconId, LANG_EN_US, imgBytes, bytesInRes))
+                        throw new Exception("UpdateResourceW(RT_ICON) failed: " + Marshal.GetLastWin32Error());
+
+                    bw.Write(w);
+                    bw.Write(h);
+                    bw.Write(colors);
+                    bw.Write(reserved);
+                    bw.Write(planes);
+                    bw.Write(bpp);
+                    bw.Write(bytesInRes);
+                    bw.Write(iconId);
+                }
+
+                byte[] grpBytes = grp.ToArray();
+                if (!UpdateResourceW(hUpd, (IntPtr)14, (IntPtr)159, LANG_EN_US, grpBytes, (uint)grpBytes.Length))
+                    throw new Exception("UpdateResourceW(RT_GROUP_ICON) failed: " + Marshal.GetLastWin32Error());
+            }
+            ok = true;
+        } finally {
+            if (!EndUpdateResourceW(hUpd, !ok) && ok)
+                throw new Exception("EndUpdateResourceW failed: " + Marshal.GetLastWin32Error());
+        }
+    }
+}
+"@
+    }
+    [PeIconUpdater]::ReplaceGroup159($exePath, $icoPath)
+}
+
 # ---------------------------------------------------------------- 1. build DLL
 $ver = Resolve-Version $Version
 $variant = if ($NoBundleAhk) { "script" } else { "win64-portable" }
@@ -135,17 +218,28 @@ if (-not $NoBundleAhk) {
 
 if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "bin") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "assets") | Out-Null
 
-# Core scripts & native hook DLL
+# Core scripts, native hook DLL & app icon
 foreach ($f in @("ime_switch.ahk", "ime_switch_tsf.ahk", "ime_switch_apply.ahk", "README.md")) {
     Copy-Item (Join-Path $toolsDir $f) (Join-Path $stageDir $f)
 }
 Copy-Item $dllPath (Join-Path $stageDir "bin\ime_hook64.dll")
 
+$iconSrc = Join-Path $toolsDir "assets\ime_switch.ico"
+if (Test-Path $iconSrc) {
+    Copy-Item $iconSrc (Join-Path $stageDir "assets\ime_switch.ico")
+}
+
 # Portable AutoHotkey runtime (renaming AutoHotkey64.exe -> ime_switch.exe
 # makes double-clicking ime_switch.exe launch ime_switch.ahk automatically).
 if ($ahkExe) {
-    Copy-Item $ahkExe (Join-Path $stageDir "ime_switch.exe")
+    $stagedExe = Join-Path $stageDir "ime_switch.exe"
+    Copy-Item $ahkExe $stagedExe
+    if (Test-Path $iconSrc) {
+        Set-ExeMainIcon $stagedExe $iconSrc
+        Write-Host "Embedded custom icon into ime_switch.exe"
+    }
 }
 
 # Ship ime_switch.ini.example so first run auto-detects the target PC's IMEs;
@@ -174,6 +268,8 @@ $wsh = New-Object -ComObject WScript.Shell
 $sc = $wsh.CreateShortcut($lnkPath)
 $sc.TargetPath = $target
 $sc.WorkingDirectory = $here
+$ico = Join-Path $here "assets\ime_switch.ico"
+if (Test-Path $ico) { $sc.IconLocation = "$ico,0" }
 $sc.Description = "Win+X Fast IME Switcher"
 $sc.Save()
 

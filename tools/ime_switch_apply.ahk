@@ -77,6 +77,17 @@ ShowConfigGui(parentHwnd := 0) {
         rows.Push({ slot: k, item: cfg.slots[k] })
 
     g := Gui("+Resize +MinSize660x480", "IME Switcher - Win+X Configuration")
+    iconPath := A_ScriptDir "\assets\ime_switch.ico"
+    if FileExist(iconPath) {
+        try {
+            hIconSmall := DllCall("LoadImageW", "Ptr", 0, "WStr", iconPath, "UInt", 1, "Int", 16, "Int", 16, "UInt", 0x10, "Ptr")
+            hIconBig := DllCall("LoadImageW", "Ptr", 0, "WStr", iconPath, "UInt", 1, "Int", 32, "Int", 32, "UInt", 0x10, "Ptr")
+            if hIconSmall
+                SendMessage(0x0080, 0, hIconSmall, , "ahk_id " g.Hwnd) ; WM_SETICON ICON_SMALL
+            if hIconBig
+                SendMessage(0x0080, 1, hIconBig, , "ahk_id " g.Hwnd)   ; WM_SETICON ICON_BIG
+        }
+    }
     g.SetFont("s9", "Segoe UI")
 
     g.AddText("xm ym", "Configured Win+X Hotkeys (X = positive integer 1, 2, 3, ...):")
