@@ -125,6 +125,8 @@ public static class ImeTest {
     [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr h);
     delegate bool EnumProc(IntPtr h, IntPtr l);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder sb, int n);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
 
     static ApplyDel apply;
     static ApplyExDel applyEx;
@@ -242,6 +244,21 @@ public static class ImeTest {
             return true;
         }, IntPtr.Zero);
         return list.ToArray();
+    }
+
+    public static IntPtr FindVisibleWindowByTitle(int pid, string expectedTitle) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            uint p;
+            GetWindowThreadProcessId(h, out p);
+            if (p == (uint)pid && IsWindowVisible(h)) {
+                var sb = new StringBuilder(256);
+                GetWindowTextW(h, sb, sb.Capacity);
+                if (sb.ToString() == expectedTitle) { found = h; return false; }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
     }
 
     public static string WatchProcess(int pid, int watchMs, int timeoutMs) {
@@ -479,13 +496,15 @@ ExitApp 0
 
     Write-Host ""
     Write-Host "U6 - cross-process DLL hook injection and Win+0 config GUI startup"
-    $guiProc = Start-Process $ahk -ArgumentList @("/ErrorStdOut", ('"' + $applyScript + '"'), "config") -PassThru
+    $guiOut = Join-Path $unitTmp "gui_stdout.txt"
+    $guiProc = Start-Process $ahk -ArgumentList @("/ErrorStdOut", ('"' + $applyScript + '"'), "config") -RedirectStandardOutput $guiOut -PassThru
     try {
         Start-Sleep -Milliseconds 1200
         Assert (-not $guiProc.HasExited) "Win+0 config GUI launches cleanly without syntax or runtime errors"
-        $guiProc.Refresh()
-        $guiHwnd = $guiProc.MainWindowHandle
-        Assert ($guiHwnd -ne [IntPtr]::Zero) "Win+0 config GUI exposes a top-level window"
+        $guiErr = if (Test-Path $guiOut) { (Get-Content $guiOut -Raw -ErrorAction SilentlyContinue) } else { "" }
+        Assert ([string]::IsNullOrWhiteSpace($guiErr)) ("Win+0 config GUI produced no AHK errors" + $(if ($guiErr) { ": " + $guiErr.Trim() }))
+        $guiHwnd = [ImeTest]::FindVisibleWindowByTitle($guiProc.Id, "IME Switcher - Win+X Configuration")
+        Assert ($guiHwnd -ne [IntPtr]::Zero) "Win+0 config GUI opened visible window 'IME Switcher - Win+X Configuration'"
         if ($guiHwnd -ne [IntPtr]::Zero) {
             foreach ($pair in @(@(0x0804, "00000804"), @(0x0411, "00000411"), @(0x0409, "00000409"))) {
                 $r = [ImeTest]::CrossProcLayout($guiHwnd, $pair[0], $pair[1]).Split('|')

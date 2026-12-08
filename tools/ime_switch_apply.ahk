@@ -80,7 +80,7 @@ ShowConfigGui(parentHwnd := 0) {
     g.SetFont("s9", "Segoe UI")
 
     g.AddText("xm ym", "Configured Win+X Hotkeys (X = positive integer 1, 2, 3, ...):")
-    lvSlots := g.AddListView("xm y+6 w680 r8 -Multi Grid FullRowSelect", ["Hotkey", "Label", "Type", "Spec"])
+    lvSlots := g.AddListView("xm y+6 w680 r8 -Multi Grid +LV0x20", ["Hotkey", "Label", "Type", "Spec"])
     lvSlots.ModifyCol(1, 70)
     lvSlots.ModifyCol(2, 190)
     lvSlots.ModifyCol(3, 65)
@@ -94,7 +94,7 @@ ShowConfigGui(parentHwnd := 0) {
     btnReport := g.AddButton("x+6 yp w120", "Copy Profile Report")
 
     g.AddText("xm y+14", "Installed Input Methods on this PC (double-click or click Add to append):")
-    lvAvail := g.AddListView("xm y+6 w680 r6 -Multi Grid FullRowSelect", ["Label", "Type", "Spec"])
+    lvAvail := g.AddListView("xm y+6 w680 r6 -Multi Grid +LV0x20", ["Label", "Type", "Spec"])
     lvAvail.ModifyCol(1, 210)
     lvAvail.ModifyCol(2, 65)
     lvAvail.ModifyCol(3, 395)
