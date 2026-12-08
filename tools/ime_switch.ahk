@@ -21,6 +21,17 @@
 ; Win+1 English (US)
 ; Win+2 Microsoft Pinyin
 ; Win+3 Weasel
+; Win+4 Japanese (if installed)
+;
+; Why the window used to freeze:
+;   ITfInputProcessorProfileMgr::ActivateProfile with TF_IPPMF_FORSESSION
+;   notifies every TSF client on the desktop, and a foreground Chromium or
+;   Electron window then blocks while it rebuilds its input context. Two
+;   things keep that cost off the hotkey:
+;     1. Plain keyboard layouts (English, Japanese) are switched with
+;        WM_INPUTLANGCHANGEREQUEST, which only touches the focused window.
+;     2. TSF switching is queued with SetTimer so the hotkey returns at once,
+;        and the TSF objects are created at startup instead of on first use.
 ;
 ; Keep this script running (preferably as Administrator); Win+1/2/3 are
 ; reserved by the taskbar.
@@ -168,9 +179,30 @@ ActivateTip(langid, clsid, profile) {
         , "UInt", ACTIVATE_FLAGS
         , "Int")
     if hr != 0 && hr != 1
-        MsgBox "ActivateTip failed: 0x" Format("{:08X}", hr & 0xFFFFFFFF)
+        TrayTip("ActivateTip failed: 0x" Format("{:08X}", hr & 0xFFFFFFFF), "IME switch", 3)
 }
 
+; WM_INPUTLANGCHANGEREQUEST: ask the focused window to switch keyboard layout.
+; This only touches the foreground window instead of broadcasting to the whole
+; session, so plain keyboard layouts (English, Japanese) switch instantly.
+SwitchKeyboardLayout(klid, langid) {
+    hkl := DllCall("LoadKeyboardLayoutW", "WStr", klid, "UInt", 1, "Ptr")
+    if !hkl
+        return false
+    target := FocusWindow()
+    if !target
+        return false
+    PostMessage(0x0050, 0, hkl, , "ahk_id " target)
+    ; Give the target window a moment to apply it before checking.
+    loop 20 {
+        Sleep 10
+        if (CurrentThreadLangId() = langid)
+            return true
+    }
+    return false
+}
+
+; TSF fallback, used when the focused window ignores WM_INPUTLANGCHANGEREQUEST.
 ActivateKeyboard(klid, langid) {
     Tsf.Init()
     hkl := DllCall("LoadKeyboardLayoutW", "WStr", klid, "UInt", 1, "Ptr")
@@ -183,8 +215,41 @@ ActivateKeyboard(klid, langid) {
         , "Ptr", hkl
         , "UInt", ACTIVATE_FLAGS
         , "Int")
-    if hr != 0 && hr != 1
+    ; Activation through TSF for keyboard layouts is flaky on Windows 11: it can
+    ; report S_OK without changing anything. Always confirm with a message.
+    if (CurrentThreadLangId() != langid)
         PostMessage(0x0050, 0, hkl, , "A")
+}
+
+SwitchLayout(klid, langid) {
+    if SwitchKeyboardLayout(klid, langid)
+        return
+    ActivateKeyboard(klid, langid)
+}
+
+; The window that currently has keyboard focus inside the foreground thread.
+FocusWindow() {
+    static GUITHREADINFO_SIZE := 8 + 6 * A_PtrSize + 16
+    fg := DllCall("GetForegroundWindow", "Ptr")
+    if !fg
+        return 0
+    tid := DllCall("GetWindowThreadProcessId", "Ptr", fg, "UInt*", &pid := 0, "UInt")
+    gui := Buffer(GUITHREADINFO_SIZE, 0)
+    NumPut("UInt", GUITHREADINFO_SIZE, gui, 0)
+    if !DllCall("GetGUIThreadInfo", "UInt", tid, "Ptr", gui, "Int")
+        return fg
+    focus := NumGet(gui, 8 + A_PtrSize, "Ptr")
+    return focus ? focus : fg
+}
+
+; Language ID of the keyboard layout the foreground thread is using.
+CurrentThreadLangId() {
+    fg := DllCall("GetForegroundWindow", "Ptr")
+    if !fg
+        return 0
+    tid := DllCall("GetWindowThreadProcessId", "Ptr", fg, "UInt*", &pid := 0, "UInt")
+    hkl := DllCall("GetKeyboardLayout", "UInt", tid, "Ptr")
+    return hkl & 0xFFFF
 }
 
 #0:: {
@@ -226,6 +291,10 @@ ActivateKeyboard(klid, langid) {
 ; looks like the window freezing. Return from the hotkey first, then switch.
 PendingSwitch := 0
 
+; Create the TSF objects once, at startup. The first ActivateProfile call loads
+; text service DLLs and used to add a visible stall to the first few switches.
+Tsf.Init()
+
 QueueSwitch(fn) {
     global PendingSwitch
     PendingSwitch := fn
@@ -241,7 +310,7 @@ ApplyPendingSwitch() {
     try fn()
 }
 
-#1::QueueSwitch(() => ActivateKeyboard(EN_US_KLID, 0x0409))
+#1::QueueSwitch(() => SwitchLayout(EN_US_KLID, 0x0409))
 #2::QueueSwitch(() => ActivateTip(0x0804, PINYIN_CLSID, PINYIN_PROFILE))
 #3::QueueSwitch(() => ActivateTip(0x0804, WEASEL_CLSID, WEASEL_PROFILE))
-#4::QueueSwitch(() => ActivateKeyboard(JP_JP_KLID, 0x0411))
+#4::QueueSwitch(() => SwitchLayout(JP_JP_KLID, 0x0411))
