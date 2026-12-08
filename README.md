@@ -2,6 +2,10 @@
   <img src="assets/ime_switch.png" width="96" alt="IME Direct Switcher icon" />
 </p>
 
+<p align="center">
+  <strong>English</strong> | <a href="README.zh.md">简体中文</a>
+</p>
+
 # IME Direct Switcher
 
 Fast, non-blocking Windows input method switcher powered by AutoHotkey v2 and a

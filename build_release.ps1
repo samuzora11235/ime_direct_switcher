@@ -221,8 +221,9 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "bin") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "assets") | Out-Null
 
 # Core scripts, native hook DLL & app icon
-foreach ($f in @("ime_switch.ahk", "ime_switch_tsf.ahk", "ime_switch_apply.ahk", "README.md")) {
-    Copy-Item (Join-Path $toolsDir $f) (Join-Path $stageDir $f)
+foreach ($f in @("ime_switch.ahk", "ime_switch_tsf.ahk", "ime_switch_apply.ahk", "README.md", "README.zh.md")) {
+    $srcFile = Join-Path $toolsDir $f
+    if (Test-Path $srcFile) { Copy-Item $srcFile (Join-Path $stageDir $f) }
 }
 Copy-Item $dllPath (Join-Path $stageDir "bin\ime_hook64.dll")
 
