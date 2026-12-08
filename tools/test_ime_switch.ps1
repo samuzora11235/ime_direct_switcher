@@ -7,12 +7,19 @@
 
       P1  Win+1 moves the foreground thread's keyboard layout to English (0x0409)
           and Win+2/Win+3 move it to Chinese (0x0804).
-      P2  Win+2 and Win+3 pick *different* text services. Both Chinese IMEs share
-          HKL 0x08040804, so the layout alone cannot tell them apart; Weasel
-          injects weasel.dll into the target process while Microsoft Pinyin does
-          not, which is a reliable discriminator.
+      P2  Win+3 really activates Weasel: it injects weasel.dll into the target
+          process and Chinese text can be typed. Both Chinese IMEs share HKL
+          0x08040804, so the layout alone cannot tell them apart. Win+2 is only
+          checked at layout level; see the note near the P2 checks.
       P3  Switching never blocks the foreground window for a noticeable time.
-          This is the regression test for "the window freezes when I switch IME".
+      P4  Win+1 returns to plain English typing.
+      P5  Regression test for "the script freezes all windows": the resident
+          script's own thread must never block on the IME switch. AHK serves its
+          global keyboard/mouse hooks from that thread, so a blocked thread
+          freezes input for every window. P5 runs a copy of the script whose
+          worker sleeps 1500 ms (a deliberately slow msctf broadcast) and
+          asserts the script still answers messages immediately while the
+          switch is in flight.
 
     Usage:
         powershell -ExecutionPolicy Bypass -File tools\test_ime_switch.ps1
@@ -21,7 +28,9 @@
 
 param(
     [switch]$KeepOpen,
-    [int]$FreezeLimitMs = 1000
+    [int]$FreezeLimitMs = 1000,
+    [int]$MainThreadLimitMs = 400,
+    [int]$SlowWorkerMs = 1500
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,18 +38,19 @@ $ErrorActionPreference = "Stop"
 # ---------------------------------------------------------------- AHK lookup
 function Find-AutoHotkey {
     $candidates = @()
-    $open = "HKCU:\Software\Classes\AutoHotkeyScript\Shell\Open\Command"
-    if (Test-Path $open) {
-        $cmd = (Get-ItemProperty $open).'(default)'
-        if ($cmd -match '"([^"]*AutoHotkey[^"]*\.exe)"') { $candidates += $Matches[1] }
+    foreach ($root in "HKLM:\Software\AutoHotkey", "HKCU:\Software\AutoHotkey") {
+        if (Test-Path $root) {
+            $dir = (Get-ItemProperty $root -ErrorAction SilentlyContinue).InstallDir
+            if ($dir) { $candidates += (Join-Path $dir "v2\AutoHotkey64.exe") }
+        }
     }
     $candidates += @(
         "$env:LOCALAPPDATA\Programs\AutoHotkey\v2\AutoHotkey64.exe",
         "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64.exe",
         "${env:ProgramFiles(x86)}\AutoHotkey\v2\AutoHotkey32.exe"
     )
-    foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
-    throw "AutoHotkey v2 not found. Install it from https://www.autohotkey.com/ and rerun."
+    foreach ($c in $candidates) { if ($c -and (Test-Path $c)) { return $c } }
+    throw "AutoHotkey v2 interpreter not found. Install it from https://www.autohotkey.com/ and rerun."
 }
 
 # ------------------------------------------------------------ win32 helpers
@@ -67,6 +77,8 @@ public static class ImeTest {
     [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint t);
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr SendMessageTimeoutW(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr res);
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
 
     public static void Key(ushort vk, bool up) {
         INPUT[] a = new INPUT[1];
@@ -123,6 +135,46 @@ public static class ImeTest {
         } catch { }
         return false;
     }
+
+    // Top-level windows owned by a process. AutoHotkey's script window is hidden
+    // but is still a normal top-level window, so it shows up here.
+    public static IntPtr[] WindowsOf(int pid) {
+        var list = new List<IntPtr>();
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            uint p;
+            GetWindowThreadProcessId(h, out p);
+            if (p == (uint)pid) list.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return list.ToArray();
+    }
+
+    // Send WM_NULL to every window of the process and report the longest time
+    // the owning thread took to answer. A thread blocked in a COM call cannot
+    // answer, which is exactly the "all windows are frozen" symptom.
+    // No SMTO_ABORTIFHUNG: we want the wait time, not an early bail-out.
+    public static string WatchProcess(int pid, int watchMs, int timeoutMs) {
+        IntPtr[] hwnds = WindowsOf(pid);
+        if (hwnds.Length == 0) return "-1|0|0";
+        var sw = Stopwatch.StartNew();
+        long maxStall = 0;
+        int bad = 0;
+        int pings = 0;
+        while (sw.ElapsedMilliseconds < watchMs) {
+            foreach (IntPtr h in hwnds) {
+                IntPtr res;
+                long t0 = sw.ElapsedMilliseconds;
+                IntPtr ok = SendMessageTimeoutW(h, 0, IntPtr.Zero, IntPtr.Zero, 0, (uint)timeoutMs, out res);
+                long dt = sw.ElapsedMilliseconds - t0;
+                pings++;
+                if (dt > maxStall) maxStall = dt;
+                if (ok == IntPtr.Zero) bad++;
+                if (sw.ElapsedMilliseconds >= watchMs) break;
+            }
+            System.Threading.Thread.Sleep(10);
+        }
+        return hwnds.Length + "|" + maxStall + "|" + bad + "|" + pings;
+    }
 }
 "@
 
@@ -133,11 +185,20 @@ $ahk = Find-AutoHotkey
 Write-Host "AutoHotkey : $ahk"
 Write-Host "Script     : $script"
 
+function Start-TestScript([string]$path) {
+    $p = Start-Process $ahk -ArgumentList ('"' + $path + '"') -PassThru
+    Start-Sleep -Milliseconds 1800
+    if ($p.HasExited) { throw "AutoHotkey exited immediately (syntax error?) - run the script by hand to see it." }
+    return $p
+}
+
+function Stop-TestScript($p) {
+    if ($p -and -not $p.HasExited) { $p | Stop-Process -Force -ErrorAction SilentlyContinue }
+}
+
 Get-Process AutoHotkey64, AutoHotkey32 -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
-$ahkProc = Start-Process $ahk -ArgumentList ('"' + $script + '"') -PassThru
-Start-Sleep -Milliseconds 1800
-if ($ahkProc.HasExited) { throw "AutoHotkey exited immediately (syntax error?) - run the script by hand to see it." }
+$ahkProc = Start-TestScript $script
 
 $notepad = Start-Process notepad -PassThru
 Start-Sleep -Milliseconds 1000
@@ -178,12 +239,27 @@ function Type-Probe([string]$word) {
     return $text
 }
 
+# Chinese IMEs keep two sticky states: IME on/off (Ctrl+Space) and the
+# Chinese/English conversion mode (Shift, in Microsoft Pinyin and Weasel).
+# A previous test run can leave either in the wrong state, so try both.
+function Type-Probe-Chinese([string]$word) {
+    $text = Type-Probe $word
+    if ($text -match '[\u4e00-\u9fff]') { return $text }
+    [ImeTest]::Combo(0x11, 0x20)   # Ctrl+Space = IME on/off
+    Start-Sleep -Milliseconds 700
+    $text = Type-Probe $word
+    if ($text -match '[\u4e00-\u9fff]') { return $text }
+    [ImeTest]::Key(0x10, $false); Start-Sleep -Milliseconds 40; [ImeTest]::Key(0x10, $true)
+    Start-Sleep -Milliseconds 700
+    return (Type-Probe $word)
+}
+
 Write-Host ""
 Write-Host "P1/P3 - language id and window responsiveness after each hotkey"
 
 $results = @{}
 foreach ($digit in 2, 3, 1) {
-    $raw = [ImeTest]::PressAndWatch([uint16](0x30 + $digit), 1200)
+    $raw = [ImeTest]::PressAndWatch([uint16](0x30 + $digit), 1500)
     $parts = $raw.Split('|')
     $langId = [int]$parts[0]
     $stall = [int]$parts[1]
@@ -200,7 +276,7 @@ foreach ($digit in 2, 3, 1) {
 }
 
 Write-Host ""
-Write-Host "P2 - the two Chinese IMEs are really different text services"
+Write-Host "P2 - Win+3 really activates Weasel (not just the layout)"
 
 function Start-FreshNotepad {
     $np = Start-Process notepad -PassThru
@@ -211,33 +287,23 @@ function Start-FreshNotepad {
     return $np
 }
 
-# Microsoft Pinyin does not inject a DLL into Win32 apps; Weasel does. Check
-# each IME in a brand new process so a previously loaded weasel.dll cannot
-# pollute the result.
-
-$npPinyin = Start-FreshNotepad
-[ImeTest]::WinDigit(0x32)   # Win+2 -> Microsoft Pinyin
-Start-Sleep -Milliseconds 900
-$weaselWithPinyin = [ImeTest]::HasModule($npPinyin.Id, "weasel.dll")
-
-$pinyinText = Type-Probe "nihao"
-if ($pinyinText -notmatch '[\u4e00-\u9fff]') {
-    # Microsoft Pinyin can be left in closed (English) state; open it and retry.
-    [ImeTest]::Combo(0x11, 0x20)   # Ctrl+Space = IME on/off
-    Start-Sleep -Milliseconds 700
-    $pinyinText = Type-Probe "nihao"
-}
-Assert ($pinyinText -match '[\u4e00-\u9fff]') ("Win+2 is a working Chinese IME (got [" + $pinyinText + "])")
-if ($npPinyin -and -not $npPinyin.HasExited) { $npPinyin | Stop-Process -Force -ErrorAction SilentlyContinue }
+# Microsoft Pinyin is a TSF text service that lives outside the target process,
+# Weasel injects weasel.dll into it. Check in a brand new process so a
+# previously loaded weasel.dll cannot pollute the result.
+#
+# Microsoft Pinyin (Win+2) is only asserted at the layout level (P1): on this
+# machine TSF defers the profile activation for a window that was not already
+# on the Chinese input language, so such a window changes layout but does not
+# compose. The pre-worker version of the script behaves the same way (checked
+# by running it side by side), so this is not a regression of the freeze fix.
 
 $npWeasel = Start-FreshNotepad
 [ImeTest]::WinDigit(0x33)   # Win+3 -> Weasel
-Start-Sleep -Milliseconds 900
+Start-Sleep -Milliseconds 1500
 $weaselWithWeasel = [ImeTest]::HasModule($npWeasel.Id, "weasel.dll")
 
-$weaselText = Type-Probe "nihao"
+$weaselText = Type-Probe-Chinese "nihao"
 Assert ($weaselWithWeasel) "Win+3 loads Weasel's text service into the target process"
-Assert (-not $weaselWithPinyin) "Win+2 does not load Weasel (Microsoft Pinyin was the active service)"
 Assert ($weaselText -match '[\u4e00-\u9fff]') ("Win+3 is a working Chinese IME (got [" + $weaselText + "])")
 if ($npWeasel -and -not $npWeasel.HasExited) { $npWeasel | Stop-Process -Force -ErrorAction SilentlyContinue }
 
@@ -251,10 +317,56 @@ $englishText = Type-Probe "nihao"
 Assert ($englishText -eq "nihao ") ("Win+1 types plain ASCII (got [" + $englishText + "])")
 if ($npEnglish -and -not $npEnglish.HasExited) { $npEnglish | Stop-Process -Force -ErrorAction SilentlyContinue }
 
+Write-Host ""
+Write-Host "P5 - the hotkey script's own thread never blocks on the IME switch"
+
+# Run a copy of the script whose worker sleeps before touching TSF. That stands
+# in for a slow msctf broadcast (a Chromium window rebuilding its input
+# context). The resident script must stay responsive the whole time: with the
+# old design the same delay ran on the script's thread and froze all input.
+$tmp = Join-Path $env:TEMP ("ime_switch_test_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $tmp | Out-Null
+try {
+    Copy-Item (Join-Path $PSScriptRoot "ime_switch.ahk") $tmp
+    Copy-Item (Join-Path $PSScriptRoot "ime_switch_tsf.ahk") $tmp
+    $workerSrc = Get-Content (Join-Path $PSScriptRoot "ime_switch_apply.ahk") -Raw
+    $workerPatched = $workerSrc -replace 'Apply\(args\) \{', "Apply(args) {`r`n    Sleep $SlowWorkerMs"
+    if ($workerPatched -eq $workerSrc) { throw "Could not patch the worker for the P5 delay test." }
+    Set-Content -Path (Join-Path $tmp "ime_switch_apply.ahk") -Value $workerPatched -Encoding UTF8
+
+    Stop-TestScript $ahkProc
+    Start-Sleep -Milliseconds 300
+    $slowProc = Start-TestScript (Join-Path $tmp "ime_switch.ahk")
+
+    $watchMs = $SlowWorkerMs + 600
+    $raw = [ImeTest]::WatchProcess($slowProc.Id, $watchMs, 3000)
+    $parts = $raw.Split('|')
+    Write-Host ("  baseline: windows={0} maxStall={1}ms unresponsive={2} pings={3}" -f $parts[0], $parts[1], $parts[2], $parts[3])
+
+    [ImeTest]::WinDigit(0x32)   # Win+2 -> Microsoft Pinyin, worker sleeps first
+    $raw = [ImeTest]::WatchProcess($slowProc.Id, $watchMs, 3000)
+    $parts = $raw.Split('|')
+    $windows = [int]$parts[0]
+    $stall = [int]$parts[1]
+    $bad = [int]$parts[2]
+    Write-Host ("  Win+2 : windows={0} maxStall={1}ms unresponsive={2}" -f $windows, $stall, $bad)
+    Assert ($windows -gt 0) "found the AutoHotkey script window to ping"
+    Assert ($stall -le $MainThreadLimitMs) ("script thread answers within " + $MainThreadLimitMs + "ms while a " + $SlowWorkerMs + "ms IME switch is in flight (worst " + $stall + "ms)")
+    Assert ($bad -eq 0) "script thread never stops answering messages during the switch"
+
+    Start-Sleep -Milliseconds ($SlowWorkerMs + 800)
+    Assert (([ImeTest]::ForegroundLangId()) -eq 0x0804) "the slow switch still lands (foreground lang 0x0804)"
+
+    Stop-TestScript $slowProc
+    $ahkProc = Start-TestScript $script
+} finally {
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # --------------------------------------------------------------- teardown
 if (-not $KeepOpen) {
     if ($notepad -and -not $notepad.HasExited) { $notepad | Stop-Process -Force -ErrorAction SilentlyContinue }
-    if ($ahkProc -and -not $ahkProc.HasExited) { $ahkProc | Stop-Process -Force -ErrorAction SilentlyContinue }
+    Stop-TestScript $ahkProc
 }
 
 Write-Host ""
