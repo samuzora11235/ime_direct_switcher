@@ -3,7 +3,8 @@
 # Needs mingw-w64 g++ (tested with D:\msys64\mingw64). Override with
 # -Gxx "C:\path\to\g++.exe".
 param(
-    [string]$Gxx = "D:\msys64\mingw64\bin\g++.exe"
+    [string]$Gxx = "D:\msys64\mingw64\bin\g++.exe",
+    [switch]$Strip
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,7 +17,10 @@ $dll = Join-Path $outDir "ime_hook64.dll"
 if (-not (Test-Path $Gxx)) { throw "g++ not found: $Gxx" }
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-& $Gxx -shared -O2 -Wall -Wextra -o $dll $src `
+$flags = @("-shared", "-O2", "-Wall", "-Wextra")
+if ($Strip) { $flags += "-s" }
+
+& $Gxx @flags -o $dll $src `
     -lole32 -loleaut32 -luuid -ladvapi32 -static-libgcc -static-libstdc++ 2>&1 |
     ForEach-Object { $_ }
 

@@ -74,13 +74,24 @@ ClearToast() {
 ; Start the worker process and return immediately without waiting.
 RunWorker(params) {
     global ApplyScript
+    if A_IsCompiled {
+        applyExe := A_ScriptDir "\ime_switch_apply.exe"
+        if !FileExist(applyExe) {
+            TrayTip("Missing " applyExe, "IME switch", 3)
+            return
+        }
+        try Run('"' applyExe '" ' params, , , &pid)
+        catch as e
+            TrayTip("Cannot start IME worker: " e.Message, "IME switch", 3)
+        return
+    }
     if !FileExist(ApplyScript) {
         TrayTip("Missing " ApplyScript, "IME switch", 3)
         return
     }
     exe := A_AhkPath
     if !exe {
-        TrayTip("Cannot find AutoHotkey.exe (script is compiled?)", "IME switch", 3)
+        TrayTip("Cannot find AutoHotkey.exe", "IME switch", 3)
         return
     }
     try Run('"' exe '" "' ApplyScript '" ' params, , , &pid)
@@ -374,7 +385,10 @@ OpenConfigFile() {
 
 RestartAsAdmin() {
     try {
-        Run('*RunAs "' A_AhkPath '" /restart "' A_ScriptFullPath '"')
+        if A_IsCompiled
+            Run('*RunAs "' A_ScriptFullPath '" /restart')
+        else
+            Run('*RunAs "' A_AhkPath '" /restart "' A_ScriptFullPath '"')
         ExitApp()
     } catch as e {
         TrayTip("Elevation cancelled or failed: " e.Message, "IME switch", 3)

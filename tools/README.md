@@ -93,3 +93,27 @@ interactive desktop session):
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\test_ime_switch.ps1
 ```
+
+### Build a release package
+
+Build a self-contained portable release zip (bundles `AutoHotkey64.exe` as
+`ime_switch.exe` so target PCs do not need AutoHotkey installed, strips
+`bin\ime_hook64.dll`, runs unit + staged smoke tests, and writes a `.sha256`
+checksum under `tools\dist\`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\build_release.ps1
+powershell -ExecutionPolicy Bypass -File tools\build_release.ps1 -Version v1.0.0
+```
+
+Useful flags:
+
+- `-NoBundleAhk` — build a slim script-only zip (requires AutoHotkey v2 on the
+  target machine).
+- `-IncludeLocalIni` — bundle your local `ime_switch.ini` (by default only
+  `ime_switch.ini.example` is shipped so the first run auto-detects the target
+  PC's input methods).
+- `-SkipBuild` / `-SkipTests` — reuse the existing DLL or skip tests.
+
+Unzip anywhere and double-click `ime_switch.exe` (or run
+`install_startup.ps1` to add it to Windows Startup).
