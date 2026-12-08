@@ -16,7 +16,7 @@
  * TF_IPPMF_FORPROCESS, and reports the resulting active profile back through
  * shared memory. Only the one process is touched.
  *
- * Entry points for callers (tools/ime_switch.ahk):
+ * Entry points for callers (ime_switch.ahk):
  *
  *     LONG ImeSwitchApplyEx(HWND hwnd, int verb, int langid,
  *                           const GUID *clsid, const GUID *profile,
@@ -29,7 +29,7 @@
  * Returns 0 on success (out->hr holds the TSF result), or one of the negative
  * IME_ERR_* codes when the request could not be delivered.
  *
- * Build: tools/native/build.ps1
+ * Build: native/build.ps1
  */
 
 #ifndef _WIN32_WINNT

@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 <#
-    Unit and end-to-end test suite for tools/ime_switch.ahk.
+    Unit and end-to-end test suite for ime_switch.ahk.
 
     Offline unit/integration checks (run always, or exclusively with -UnitOnly):
       U1  ime_hook64.dll exports ImeSwitchApply + ImeSwitchApplyEx, rejects
@@ -28,9 +28,9 @@
       P7  The fast in-thread path is actually used and stays within its budget.
 
     Usage:
-        powershell -ExecutionPolicy Bypass -File tools\test_ime_switch.ps1
-        powershell -ExecutionPolicy Bypass -File tools\test_ime_switch.ps1 -UnitOnly
-        powershell -ExecutionPolicy Bypass -File tools\test_ime_switch.ps1 -KeepOpen
+        powershell -ExecutionPolicy Bypass -File test_ime_switch.ps1
+        powershell -ExecutionPolicy Bypass -File test_ime_switch.ps1 -UnitOnly
+        powershell -ExecutionPolicy Bypass -File test_ime_switch.ps1 -KeepOpen
 #>
 
 param(
@@ -314,7 +314,7 @@ $tsfScript = Join-Path $PSScriptRoot "ime_switch_tsf.ahk"
 $iniFile = Join-Path $PSScriptRoot "ime_switch.ini"
 
 if (-not (Test-Path $script)) { throw "Missing $script" }
-if (-not (Test-Path $HookDll)) { throw "Missing $HookDll - run tools\native\build.ps1" }
+if (-not (Test-Path $HookDll)) { throw "Missing $HookDll - run native\build.ps1" }
 [ImeTest]::LoadHook($HookDll)
 
 $ahk = Find-AutoHotkey

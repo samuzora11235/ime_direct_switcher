@@ -1,4 +1,4 @@
-# Build tools/bin/ime_hook64.dll from tools/native/ime_hook.cpp.
+# Build bin/ime_hook64.dll from native/ime_hook.cpp.
 #
 # Needs mingw-w64 g++ (tested with D:\msys64\mingw64). Override with
 # -Gxx "C:\path\to\g++.exe".

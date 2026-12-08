@@ -1,22 +1,22 @@
 #Requires -Version 5.1
 <#
-    Build a portable release package for tools/ime_switch.ahk.
+    Build a portable release package for ime_switch.ahk.
 
     By default this script:
-      1. Builds a stripped release tools/bin/ime_hook64.dll via native/build.ps1
+      1. Builds a stripped release bin/ime_hook64.dll via native/build.ps1
       2. Runs the unit & cross-process test suite (test_ime_switch.ps1 -UnitOnly)
       3. Stages a zero-install portable folder bundling AutoHotkey64.exe as
          ime_switch.exe (double-clicking ime_switch.exe runs ime_switch.ahk
          automatically without installing AutoHotkey on the target PC)
       4. Smoke-tests the staged portable package (startup, auto-generation of
          ime_switch.ini, and Win+0 configuration GUI launch)
-      5. Produces a .zip archive and .sha256 checksum in tools/dist/
+      5. Produces a .zip archive and .sha256 checksum in dist/
 
     Usage:
-        powershell -ExecutionPolicy Bypass -File tools\build_release.ps1
-        powershell -ExecutionPolicy Bypass -File tools\build_release.ps1 -Version v1.0.0
-        powershell -ExecutionPolicy Bypass -File tools\build_release.ps1 -NoBundleAhk
-        powershell -ExecutionPolicy Bypass -File tools\build_release.ps1 -SkipBuild -SkipTests
+        powershell -ExecutionPolicy Bypass -File build_release.ps1
+        powershell -ExecutionPolicy Bypass -File build_release.ps1 -Version v1.0.0
+        powershell -ExecutionPolicy Bypass -File build_release.ps1 -NoBundleAhk
+        powershell -ExecutionPolicy Bypass -File build_release.ps1 -SkipBuild -SkipTests
 #>
 
 param(
