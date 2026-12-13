@@ -68,6 +68,8 @@ static const GUID kCatKeyboard =
 #define IME_VERB_TIP     1
 #define IME_VERB_LAYOUT  2
 #define IME_VERB_QUERY   3
+#define IME_VERB_ENSURE  4
+#define IME_VERB_PROBE   5
 
 /* Transport status codes returned by ImeSwitchApply / ImeSwitchApplyEx. */
 #define IME_ERR_NO_WINDOW   (-1)
@@ -88,6 +90,10 @@ typedef struct {
     LONG_PTR  activeHkl;
     GUID      activeClsid;
     GUID      activeProfile;
+    LONG      ensureMode;   /* 1 = native mode confirmed                 */
+    LONG      imeConv;      /* IMM conversion status (-1 = unavailable)  */
+    LONG      tsfConv;      /* TSF conversion compartment (-1 = unset)   */
+    LONG      reserved;
 } ImeResult;
 
 /* Shared between this process and the hooked thread. */
@@ -100,6 +106,10 @@ typedef struct {
     GUID  profile;          /* TIP profile GUID (for IME_VERB_TIP)       */
     WCHAR klid[16];         /* optional KLID string (for IME_VERB_LAYOUT)*/
     LONG  hr;               /* TSF HRESULT                               */
+    LONG  ensureMode;       /* 1 = native IME mode confirmed (ENSURE)     */
+    LONG  immConv;          /* IMM conversion status (-1 = unavailable)   */
+    LONG  tsfConv;          /* TSF conversion compartment (-1 = unset)    */
+    HWND  target;           /* focused control passed by the caller       */
     LONG  activeType;       /* TF_PROFILETYPE_*                          */
     LONG  activeLangid;     /* active LANGID                             */
     LONG  pad;
@@ -110,6 +120,11 @@ typedef struct {
 
 static CRITICAL_SECTION gCallLock;
 static BOOL gCallLockInit = FALSE;
+
+/* Diagnostics captured by EnsureChineseMode(). */
+static LONG gImmConv = -1;
+static LONG gTsfConv = -1;
+static LONG gImmOpen = -1;
 
 /* ------------------------------------------------------------------ */
 /* code that runs inside the target process                            */
@@ -268,6 +283,134 @@ static void FillActive(ITfInputProcessorProfileMgr *mgr, ImeShared *sh)
     }
 }
 
+static const GUID kCompartmentConversion =
+    { 0xCCF05DD8, 0x4A87, 0x11D7, { 0xA6, 0xE2, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C } };
+
+/* Read the IME state in the focused window's own thread without changing it.
+ * IMM is authoritative when available; the TSF conversion compartment is the
+ * fallback. Returns 1 for native (Chinese), 0 for alphanumeric/unknown. */
+static LONG ProbeImeMode(HWND hwnd)
+{
+    HWND focus = (hwnd != NULL) ? hwnd : GetFocus();
+    LONG native = -1;
+
+    gImmConv = -1;
+    gTsfConv = -1;
+    gImmOpen = -1;
+
+    if (focus != NULL) {
+        HIMC imc = ImmGetContext(focus);
+        if (imc != NULL) {
+            DWORD conversion = 0, sentence = 0;
+            gImmOpen = ImmGetOpenStatus(imc) ? 1 : 0;
+            if (ImmGetConversionStatus(imc, &conversion, &sentence)) {
+                gImmConv = (LONG)conversion;
+                native = (conversion & IME_CMODE_NATIVE) ? 1 : 0;
+            }
+            ImmReleaseContext(focus, imc);
+        }
+    }
+
+    ITfThreadMgr *threadMgr = NULL;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TF_ThreadMgr, NULL,
+                                   CLSCTX_INPROC_SERVER, IID_ITfThreadMgr,
+                                   (void **)&threadMgr)) && threadMgr != NULL) {
+        TfClientId clientId = 0;
+        BOOL activated = SUCCEEDED(threadMgr->Activate(&clientId));
+        ITfCompartmentMgr *compartments = NULL;
+        if (SUCCEEDED(threadMgr->GetGlobalCompartment(&compartments))
+            && compartments != NULL) {
+            ITfCompartment *compartment = NULL;
+            if (SUCCEEDED(compartments->GetCompartment(
+                    kCompartmentConversion,
+                    &compartment)) && compartment != NULL) {
+                VARIANT value;
+                VariantInit(&value);
+                if (SUCCEEDED(compartment->GetValue(&value))
+                    && value.vt == VT_I4) {
+                    gTsfConv = (LONG)value.lVal;
+                    if (native < 0)
+                        native = (value.lVal & 0x1) ? 1 : 0;
+                }
+                VariantClear(&value);
+                compartment->Release();
+            }
+            compartments->Release();
+        }
+        if (activated)
+            threadMgr->Deactivate();
+        threadMgr->Release();
+    }
+
+    return native > 0 ? 1 : 0;
+}
+
+static LONG EnsureChineseMode(HWND hwnd)
+{
+    HWND focus = (hwnd != NULL) ? hwnd : GetFocus();
+    LONG native = 0;
+
+    gImmConv = -1;
+    gTsfConv = -1;
+    gImmOpen = -1;
+
+    if (focus != NULL) {
+        HIMC imc = ImmGetContext(focus);
+        if (imc != NULL) {
+            DWORD conversion = 0, sentence = 0;
+            gImmOpen = ImmGetOpenStatus(imc) ? 1 : 0;
+            ImmSetOpenStatus(imc, TRUE);
+            if (ImmGetConversionStatus(imc, &conversion, &sentence)) {
+                gImmConv = (LONG)conversion;
+                if (!(conversion & IME_CMODE_NATIVE))
+                    ImmSetConversionStatus(imc, conversion | IME_CMODE_NATIVE,
+                                           sentence);
+                if (ImmGetConversionStatus(imc, &conversion, &sentence)
+                    && (conversion & IME_CMODE_NATIVE))
+                    native = 1;
+            }
+            ImmReleaseContext(focus, imc);
+        }
+    }
+
+    ITfThreadMgr *threadMgr = NULL;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TF_ThreadMgr, NULL,
+                                   CLSCTX_INPROC_SERVER, IID_ITfThreadMgr,
+                                   (void **)&threadMgr)) && threadMgr != NULL) {
+        TfClientId clientId = 0;
+        BOOL activated = SUCCEEDED(threadMgr->Activate(&clientId));
+        ITfCompartmentMgr *compartments = NULL;
+        if (SUCCEEDED(threadMgr->GetGlobalCompartment(&compartments))
+            && compartments != NULL) {
+            ITfCompartment *compartment = NULL;
+            if (SUCCEEDED(compartments->GetCompartment(
+                    kCompartmentConversion,
+                    &compartment)) && compartment != NULL) {
+                VARIANT value;
+                VariantInit(&value);
+                if (SUCCEEDED(compartment->GetValue(&value))
+                    && value.vt == VT_I4 && (value.lVal & 0x1)) {
+                    gTsfConv = (LONG)value.lVal;
+                    native = 1;
+                } else if (value.vt == VT_I4) {
+                    gTsfConv = (LONG)value.lVal;
+                    value.lVal |= 0x1;
+                    if (SUCCEEDED(compartment->SetValue(clientId, &value)))
+                        native = 1;
+                }
+                VariantClear(&value);
+                compartment->Release();
+            }
+            compartments->Release();
+        }
+        if (activated)
+            threadMgr->Deactivate();
+        threadMgr->Release();
+    }
+
+    return native;
+}
+
 static void Serve(ImeShared *sh)
 {
     ITfInputProcessorProfileMgr *mgr = NULL;
@@ -288,59 +431,17 @@ static void Serve(ImeShared *sh)
         mgr->Release();
     }
 
-    /* Set TSF's keyboard compartments in the target thread. IMM compatibility
-     * calls alone are ignored by some modern TSF input methods. */
-    if (sh->verb == IME_VERB_TIP && (sh->langid & 0x03ff) == 0x0004
-        && (hr == S_OK || hr == S_FALSE)) {
-        ITfThreadMgr *threadMgr = NULL;
-        TfClientId clientId = 0;
-        if (SUCCEEDED(CoCreateInstance(CLSID_TF_ThreadMgr, NULL,
-                                       CLSCTX_INPROC_SERVER, IID_ITfThreadMgr,
-                                       (void **)&threadMgr)) && threadMgr != NULL) {
-            if (SUCCEEDED(threadMgr->Activate(&clientId))) {
-                ITfCompartmentMgr *compartments = NULL;
-                if (SUCCEEDED(threadMgr->GetGlobalCompartment(&compartments))
-                    && compartments != NULL) {
-                    const GUID openClose = {0x58273aad, 0x01bb, 0x4164,
-                        {0x95, 0xc6, 0x75, 0x5b, 0xa0, 0xb5, 0x16, 0x2d}};
-                    const GUID inputMode = {0xccf05dd8, 0x4a87, 0x11d7,
-                        {0xa6, 0xe2, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c}};
-                    const GUID *ids[] = {&openClose, &inputMode};
-                    const LONG values[] = {1, 0x0001};
-                    for (int i = 0; i < 2; ++i) {
-                        ITfCompartment *compartment = NULL;
-                        if (SUCCEEDED(compartments->GetCompartment(*ids[i],
-                                                                    &compartment))
-                            && compartment != NULL) {
-                            VARIANT value;
-                            VariantInit(&value);
-                            value.vt = VT_I4;
-                            value.lVal = values[i];
-                            compartment->SetValue(clientId, &value);
-                            VariantClear(&value);
-                            compartment->Release();
-                        }
-                    }
-                    compartments->Release();
-                }
-                threadMgr->Deactivate();
-            }
-            threadMgr->Release();
-        }
-
-        HWND focus = GetFocus();
-        if (focus != NULL) {
-            HIMC imc = ImmGetContext(focus);
-            if (imc != NULL) {
-                ImmSetOpenStatus(imc, TRUE);
-                DWORD conversion = 0, sentence = 0;
-                if (ImmGetConversionStatus(imc, &conversion, &sentence))
-                    ImmSetConversionStatus(imc, conversion | IME_CMODE_NATIVE,
-                                           sentence);
-                ImmReleaseContext(focus, imc);
-            }
-        }
-    }
+    sh->ensureMode = 0;
+    if (sh->verb == IME_VERB_PROBE)
+        sh->ensureMode = ProbeImeMode(sh->target);
+    else if (sh->verb == IME_VERB_ENSURE)
+        sh->ensureMode = EnsureChineseMode(sh->target);
+    else if (sh->verb == IME_VERB_TIP && (sh->langid & 0x03ff) == 0x0004
+             && (hr == S_OK || hr == S_FALSE))
+        sh->ensureMode = EnsureChineseMode(sh->target);
+    sh->immConv = gImmConv;
+    sh->tsfConv = gTsfConv;
+    sh->pad = gImmOpen;
 
     if (co == S_OK || co == S_FALSE)
         CoUninitialize();
@@ -571,6 +672,10 @@ static LONG ReadResult(const ImeShared *sh, ImeResult *out)
         out->activeHkl = sh->activeHkl;
         out->activeClsid = sh->activeClsid;
         out->activeProfile = sh->activeProfile;
+        out->ensureMode = sh->ensureMode;
+        out->imeConv = sh->immConv;
+        out->tsfConv = sh->tsfConv;
+        out->reserved = sh->pad;
     }
     return 0;
 }
@@ -611,6 +716,7 @@ LONG ImeSwitchApplyEx(HWND hwnd, int verb, int langid, const GUID *clsid,
         memset(&localSh, 0, sizeof(localSh));
         localSh.verb = verb;
         localSh.langid = langid;
+        localSh.target = hwnd;
         if (clsid != NULL) localSh.clsid = *clsid;
         if (profile != NULL) localSh.profile = *profile;
         CopyKlid(localSh.klid, klid);
@@ -651,6 +757,7 @@ LONG ImeSwitchApplyEx(HWND hwnd, int verb, int langid, const GUID *clsid,
     seq = InterlockedIncrement(&sh->seq);
     sh->verb = verb;
     sh->langid = langid;
+    sh->target = hwnd;
     if (clsid != NULL)  sh->clsid = *clsid;   else memset(&sh->clsid, 0, sizeof(GUID));
     if (profile != NULL) sh->profile = *profile; else memset(&sh->profile, 0, sizeof(GUID));
     CopyKlid(sh->klid, klid);

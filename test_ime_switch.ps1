@@ -20,6 +20,8 @@
           process, and Win+3 loads weasel.dll and composes Chinese text.
       P3  Switching never blocks the foreground window for a noticeable time.
       P4  Win+1 returns to plain English typing.
+      P8  After Microsoft Pinyin is left in English mode, Win+2 restores
+          direct Chinese typing without another Shift.
       P5  Fallback regression test: with the fast DLL path unavailable, the
           script falls back to ime_switch_apply.ahk, whose TSF call is
           deliberately slowed to 1500ms. The resident script must stay
@@ -91,6 +93,7 @@ public static class ImeTest {
         public int status, hr, activeType, activeLangid;
         public IntPtr activeHkl;
         public Guid activeClsid, activeProfile;
+        public int ensureMode, imeConv, tsfConv, reserved;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -102,6 +105,7 @@ public static class ImeTest {
                                    ref Guid profile, string klid, int timeoutMs, ref ImeResult outRes);
 
     [DllImport("user32.dll")] static extern uint SendInput(uint n, INPUT[] p, int cb);
+    [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint mapType);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
     [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint t);
@@ -178,6 +182,7 @@ public static class ImeTest {
         INPUT[] a = new INPUT[1];
         a[0].type = 1;
         a[0].u.ki.wVk = vk;
+        a[0].u.ki.wScan = (ushort)MapVirtualKey(vk, 0);
         a[0].u.ki.dwFlags = up ? 2u : 0u;
         SendInput(1, a, Marshal.SizeOf(typeof(INPUT)));
     }
@@ -531,6 +536,17 @@ if ($UnitOnly) {
     exit 1
 }
 
+# Interactive input checks need a real input desktop. A locked workstation
+# (LockApp owns the foreground window) makes every keystroke test meaningless.
+$lockPid = 0
+[void][ImeTest]::GetWindowThreadProcessId([ImeTest]::GetForegroundWindow(), [ref]$lockPid)
+$lockName = (Get-Process -Id $lockPid -ErrorAction SilentlyContinue).ProcessName
+if ($lockName -eq "LockApp") {
+    Write-Host ""
+    Write-Host "SKIP interactive checks: the desktop is locked. Unlock and rerun for P1-P8." -ForegroundColor Yellow
+    exit 0
+}
+
 # ======================================================= INTERACTIVE E2E TESTS
 $logFile = Join-Path $env:TEMP ("ime_switch_test_" + [guid]::NewGuid().ToString("N") + ".log")
 $env:IME_SWITCH_LOG = $logFile
@@ -663,6 +679,28 @@ Start-Sleep -Milliseconds 800
 $englishText = Type-Probe "nihao"
 Assert ($englishText -eq "nihao ") ("Win+1 types plain ASCII (got [" + $englishText + "])")
 if ($npEnglish -and -not $npEnglish.HasExited) { $npEnglish | Stop-Process -Force -ErrorAction SilentlyContinue }
+
+Write-Host ""
+Write-Host "P8 - Win+2 restores Chinese mode after Microsoft Pinyin was left in English mode"
+
+$npMode = Start-FreshNotepad
+[ImeTest]::WinDigit(0x32)   # Win+2 -> Microsoft Pinyin
+Start-Sleep -Milliseconds 1200
+$modeFirst = Type-Probe "nihao"
+Assert ($modeFirst -match '[\u4e00-\u9fff]') ("Microsoft Pinyin starts in Chinese input mode (got [" + $modeFirst + "])")
+
+[ImeTest]::Key(0x10, $false); Start-Sleep -Milliseconds 80; [ImeTest]::Key(0x10, $true)
+Start-Sleep -Milliseconds 600
+$modeEnglish = Type-Probe "nihao"
+Assert ($modeEnglish -eq "nihao ") ("Shift switches Microsoft Pinyin to English input mode (got [" + $modeEnglish + "])")
+
+[ImeTest]::WinDigit(0x31)   # Win+1 -> English layout
+Start-Sleep -Milliseconds 700
+[ImeTest]::WinDigit(0x32)   # Win+2 -> Microsoft Pinyin again
+Start-Sleep -Milliseconds 1800
+$modeRestored = Type-Probe "nihao"
+Assert ($modeRestored -match '[\u4e00-\u9fff]') ("Win+2 returns Microsoft Pinyin to Chinese input mode (got [" + $modeRestored + "])")
+if ($npMode -and -not $npMode.HasExited) { $npMode | Stop-Process -Force -ErrorAction SilentlyContinue }
 
 Write-Host ""
 Write-Host "P6 - explorer.exe survives the switches"

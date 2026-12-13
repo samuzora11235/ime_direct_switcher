@@ -43,6 +43,8 @@ ACTIVATE_FLAGS := TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE
 IME_VERB_TIP := 1
 IME_VERB_LAYOUT := 2
 IME_VERB_QUERY := 3
+IME_VERB_ENSURE := 4
+IME_VERB_PROBE := 5
 IME_HOOK_DLL := A_ScriptDir "\bin\ime_hook64.dll"
 
 ; Private message posted by ime_switch_apply.ahk to tell the resident
@@ -69,8 +71,9 @@ class ImeHook {
         if !this.pApplyEx && !this.pApply
             return false
         ; ImeResult: status (0), hr (4), activeType (8), activeLangid (12),
-        ; activeHkl (16), activeClsid (24), activeProfile (40); 56 bytes on x64.
-        this.res := Buffer(56, 0)
+        ; activeHkl (16), activeClsid (24), activeProfile (40),
+        ; ensureMode (56), imeConv (60), tsfConv (64); 72 bytes on x64.
+        this.res := Buffer(72, 0)
         return true
     }
 
@@ -80,7 +83,8 @@ class ImeHook {
     static Apply(hwnd, verb, langid, clsid := "", profile := "", timeoutMs := 120, klid := "") {
         if !this.Init()
             return { status: -100, hr: 0, activeType: -1, activeLangid: 0
-                   , activeHkl: 0, activeClsid: "", activeProfile: "" }
+                   , activeHkl: 0, activeClsid: "", activeProfile: ""
+                   , ensureMode: 0, imeConv: -1, tsfConv: -1, reserved: -1 }
         clsidBuf := clsid != "" ? GuidBuf(clsid) : 0
         profileBuf := profile != "" ? GuidBuf(profile) : 0
         if this.pApplyEx {
@@ -103,7 +107,11 @@ class ImeHook {
             activeLangid: NumGet(this.res, 12, "Int"),
             activeHkl: NumGet(this.res, 16, "Ptr"),
             activeClsid: GuidStr(this.res.Ptr + 24),
-            activeProfile: GuidStr(this.res.Ptr + 40)
+            activeProfile: GuidStr(this.res.Ptr + 40),
+            ensureMode: NumGet(this.res, 56, "Int"),
+            imeConv: NumGet(this.res, 60, "Int"),
+            tsfConv: NumGet(this.res, 64, "Int"),
+            reserved: NumGet(this.res, 68, "Int")
         }
     }
 }
@@ -666,40 +674,59 @@ ActivateTip(langid, clsid, profile) {
         , "Ptr", 0
         , "UInt", ACTIVATE_FLAGS
         , "Int")
-    if ((langid & 0x03FF) = 0x0004 && (hr = 0 || hr = 1))
-        SetFocusedImeOpenStatus(true)
     if hr != 0 && hr != 1
         TrayTip("ActivateTip failed: 0x" Format("{:08X}", hr & 0xFFFFFFFF), "IME switch", 3)
     return hr
 }
 
-; Open/close the IME associated with the current foreground focus window.
-SetFocusedImeOpenStatus(open := true, hwnd := 0) {
+; Re-assert native (Chinese) input mode from inside the focused window's own
+; thread. Microsoft Pinyin restores its previous alphanumeric state right after
+; activation, so this is called a few times with growing delays.
+; Re-assert Chinese input mode from inside the focused window's own thread.
+; Microsoft Pinyin both remembers an alphanumeric (English) state and can be
+; left with the IME itself closed, so the state is probed first and only a
+; wrong state is corrected. This avoids the visible "Chinese, then English"
+; flip caused by blindly rewriting the mode after activation.
+EnsureChineseImeMode(hwnd) {
     if !hwnd
-        hwnd := FocusWindow()
-    if !hwnd
-        return false
-    imc := DllCall("imm32\ImmGetContext", "Ptr", hwnd, "Ptr")
-    if !imc
-        return false
-    result := DllCall("imm32\ImmSetOpenStatus", "Ptr", imc, "Int", open, "Int")
-    if open {
-        conversion := 0
-        sentence := 0
-        if DllCall("imm32\ImmGetConversionStatus", "Ptr", imc, "UInt*", &conversion, "UInt*", &sentence, "Int")
-            DllCall("imm32\ImmSetConversionStatus", "Ptr", imc, "UInt", conversion | 0x0001, "UInt", sentence, "Int")
+        return
+    ; Never fire while the Win key of the Win+X chord is still held.
+    if (GetKeyState("LWin", "P") || GetKeyState("RWin", "P")) {
+        SetTimer(() => EnsureChineseImeMode(hwnd), -150)
+        return
     }
-    DllCall("imm32\ImmReleaseContext", "Ptr", hwnd, "Ptr", imc, "Int")
-    return result != 0
+
+    r := ImeHook.Apply(hwnd, IME_VERB_PROBE, 0x0804, "", "", 80)
+    if (r.status != 0)
+        return
+    if (r.ensureMode && r.reserved = 1)
+        return
+
+    if (r.reserved = 0) {
+        ; IME is closed: Ctrl+Space is the Windows-wide open/close toggle.
+        Send "{Blind}^{Space}"
+        Sleep 90
+        r := ImeHook.Apply(hwnd, IME_VERB_PROBE, 0x0804, "", "", 80)
+    }
+    if (r.status = 0 && r.reserved = 1 && !r.ensureMode) {
+        ; Open but still alphanumeric (English): try the direct TSF/IMM switch
+        ; first, then fall back to tapping the CN/EN key.
+        r := ImeHook.Apply(hwnd, IME_VERB_ENSURE, 0x0804, "", "", 80)
+        if (!r.ensureMode) {
+            Send "{Blind}{LShift down}{LShift up}"
+            Sleep 70
+            r := ImeHook.Apply(hwnd, IME_VERB_PROBE, 0x0804, "", "", 80)
+        }
+    }
+    Log(Format("ensure chinese: status={} native={} imm={} tsf={} open={}"
+        , r.status, r.ensureMode, r.imeConv, r.tsfConv, r.reserved))
 }
 
-; IMEs may reset the conversion mode just after ActivateProfile. Re-assert
-; native (Chinese) conversion briefly after switching, in the same target HWND.
 ScheduleChineseImeMode(hwnd) {
     if !hwnd
         return
-    for delay in [40, 150, 400]
-        SetTimer(() => SetFocusedImeOpenStatus(true, hwnd), -delay)
+    for delay in [60, 300, 900]
+        SetTimer(() => EnsureChineseImeMode(hwnd), -delay)
 }
 
 ; Currently active keyboard profile, for diagnostics and tests.

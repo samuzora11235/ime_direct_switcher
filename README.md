@@ -28,6 +28,8 @@ and without restarting `explorer.exe`.
 - If any slot `>= 10` is configured, hold `Win` and type the digits (e.g.
   `Win+1` then `0` for slot `10`; non-prefix digits still fire immediately on
   key-down, and prefix digits commit as soon as `Win` is released).
+- Switching to a Chinese TSF input method also normalises it to an open,
+  native (Chinese) input mode, even if it was left in English mode before.
 
 ## Quick Start
 
