@@ -60,6 +60,15 @@
 #ifndef KLF_NOTELLSHELL
 #define KLF_NOTELLSHELL                       0x00000080
 #endif
+#ifndef IMC_SETCONVERSIONMODE
+#define IMC_SETCONVERSIONMODE                 0x0002
+#endif
+#ifndef IMC_SETOPENSTATUS
+#define IMC_SETOPENSTATUS                     0x0006
+#endif
+#ifndef IME_CMODE_SYMBOL
+#define IME_CMODE_SYMBOL                      0x0400
+#endif
 
 static const GUID kCatKeyboard =
     { 0x34745C63, 0xB2F0, 0x4784, { 0x8B, 0x67, 0x5E, 0x12, 0xC8, 0x70, 0x1A, 0x31 } };
@@ -90,10 +99,11 @@ typedef struct {
     LONG_PTR  activeHkl;
     GUID      activeClsid;
     GUID      activeProfile;
-    LONG      ensureMode;   /* 1 = native mode confirmed                 */
+    LONG      ensureMode;   /* 1 = native mode confirmed, -1 = unknown   */
     LONG      imeConv;      /* IMM conversion status (-1 = unavailable)  */
     LONG      tsfConv;      /* TSF conversion compartment (-1 = unset)   */
-    LONG      reserved;
+    LONG      immOpen;      /* IMM open status (-1 = unavailable)        */
+    LONG      tsfOpen;      /* TSF open/close compartment (-1 = unset)   */
 } ImeResult;
 
 /* Shared between this process and the hooked thread. */
@@ -112,7 +122,8 @@ typedef struct {
     HWND  target;           /* focused control passed by the caller       */
     LONG  activeType;       /* TF_PROFILETYPE_*                          */
     LONG  activeLangid;     /* active LANGID                             */
-    LONG  pad;
+    LONG  immOpen;          /* IMM open status (-1 = unavailable)        */
+    LONG  tsfOpen;          /* TSF open/close compartment (-1 = unset)   */
     LONG_PTR activeHkl;     /* active HKL                                */
     GUID  activeClsid;      /* active TIP CLSID                          */
     GUID  activeProfile;    /* active TIP profile GUID                   */
@@ -125,6 +136,7 @@ static BOOL gCallLockInit = FALSE;
 static LONG gImmConv = -1;
 static LONG gTsfConv = -1;
 static LONG gImmOpen = -1;
+static LONG gTsfOpen = -1;
 
 /* ------------------------------------------------------------------ */
 /* code that runs inside the target process                            */
@@ -283,20 +295,122 @@ static void FillActive(ITfInputProcessorProfileMgr *mgr, ImeShared *sh)
     }
 }
 
+/* Microsoft Pinyin's CN/EN mode lives in
+ * GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION and its on/off state in
+ * GUID_COMPARTMENT_KEYBOARD_OPENCLOSE. Both are thread-global TSF
+ * compartments. MinGW's libuuid only exports the open/close GUID, so the
+ * conversion GUID is spelled out here (see msctf.idl). */
 static const GUID kCompartmentConversion =
     { 0xCCF05DD8, 0x4A87, 0x11D7, { 0xA6, 0xE2, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C } };
 
+/* Microsoft Pinyin's text service. It is the only input method here that
+ * remembers a per-thread Chinese/English mode across an input-method switch,
+ * so it is the only one that is normalised after activation. */
+static const GUID kClsidMicrosoftPinyin =
+    { 0x81D4E9C9, 0x1D3B, 0x41BC, { 0x9E, 0x6C, 0x4B, 0x40, 0xBF, 0x79, 0xE3, 0x5E } };
+
+static BOOL IsMicrosoftPinyin(const ImeShared *sh)
+{
+    return (sh->activeLangid & 0x03FF) == 0x0004
+           && memcmp(&sh->activeClsid, &kClsidMicrosoftPinyin, sizeof(GUID)) == 0;
+}
+
+/* Resolve the control that really owns the keyboard focus on this thread. */
+static HWND ResolveFocus(HWND hwnd)
+{
+    HWND focused = GetFocus();
+    if (focused != NULL)
+        return focused;
+    if (hwnd != NULL && IsWindow(hwnd))
+        return hwnd;
+    return NULL;
+}
+
+static void ReadOrWriteCompartment(TfClientId clientId,
+                                   ITfCompartmentMgr *compartments,
+                                   REFGUID guid, BOOL force, LONG forceValue,
+                                   LONG *observed)
+{
+    ITfCompartment *compartment = NULL;
+    VARIANT value;
+
+    *observed = -1;
+    if (compartments == NULL
+        || FAILED(compartments->GetCompartment(guid, &compartment))
+        || compartment == NULL)
+        return;
+
+    VariantInit(&value);
+    if (SUCCEEDED(compartment->GetValue(&value))) {
+        if (value.vt == VT_I4) {
+            if (force && ((LONG)value.lVal & forceValue) != forceValue) {
+                value.lVal = (LONG)value.lVal | forceValue;
+                if (SUCCEEDED(compartment->SetValue(clientId, &value)))
+                    *observed = (LONG)value.lVal;
+                else
+                    *observed = (LONG)value.lVal & ~forceValue;
+            } else {
+                *observed = (LONG)value.lVal;
+            }
+        } else if (force && value.vt == VT_EMPTY) {
+            value.vt = VT_I4;
+            value.lVal = forceValue;
+            if (SUCCEEDED(compartment->SetValue(clientId, &value)))
+                *observed = (LONG)value.lVal;
+        }
+    }
+    VariantClear(&value);
+    compartment->Release();
+}
+
+/* Read (and optionally force) the TSF input mode of this thread.
+ *
+ * Never call ITfThreadMgr::Deactivate unless this call activated it: when the
+ * host application already owns the thread manager, Deactivate would tear TSF
+ * down for the whole thread and make the IME stop processing keystrokes. */
+static void AccessTsfCompartments(BOOL forceNative, BOOL forceOpen)
+{
+    ITfThreadMgr *threadMgr = NULL;
+
+    gTsfConv = -1;
+    gTsfOpen = -1;
+
+    if (FAILED(CoCreateInstance(CLSID_TF_ThreadMgr, NULL, CLSCTX_INPROC_SERVER,
+                                IID_ITfThreadMgr, (void **)&threadMgr))
+        || threadMgr == NULL)
+        return;
+
+    TfClientId clientId = 0;
+    BOOL activated = (threadMgr->Activate(&clientId) == S_OK);
+    ITfCompartmentMgr *compartments = NULL;
+    if (SUCCEEDED(threadMgr->GetGlobalCompartment(&compartments))
+        && compartments != NULL) {
+        ReadOrWriteCompartment(clientId, compartments, kCompartmentConversion,
+                               forceNative, 0x1, &gTsfConv);
+        ReadOrWriteCompartment(clientId, compartments,
+                               GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+                               forceOpen, 0x1, &gTsfOpen);
+        compartments->Release();
+    }
+    if (activated)
+        threadMgr->Deactivate();
+    threadMgr->Release();
+}
+
 /* Read the IME state in the focused window's own thread without changing it.
- * IMM is authoritative when available; the TSF conversion compartment is the
- * fallback. Returns 1 for native (Chinese), 0 for alphanumeric/unknown. */
+ * IMM is authoritative for classic IMEs; for Microsoft Pinyin the TSF
+ * conversion/open-close compartments are the real state. Returns 1 for native
+ * (Chinese), 0 for alphanumeric or closed, -1 when the active input method
+ * keeps no such state. */
 static LONG ProbeImeMode(HWND hwnd)
 {
-    HWND focus = (hwnd != NULL) ? hwnd : GetFocus();
+    HWND focus = ResolveFocus(hwnd);
     LONG native = -1;
 
     gImmConv = -1;
     gTsfConv = -1;
     gImmOpen = -1;
+    gTsfOpen = -1;
 
     if (focus != NULL) {
         HIMC imc = ImmGetContext(focus);
@@ -311,102 +425,74 @@ static LONG ProbeImeMode(HWND hwnd)
         }
     }
 
-    ITfThreadMgr *threadMgr = NULL;
-    if (SUCCEEDED(CoCreateInstance(CLSID_TF_ThreadMgr, NULL,
-                                   CLSCTX_INPROC_SERVER, IID_ITfThreadMgr,
-                                   (void **)&threadMgr)) && threadMgr != NULL) {
-        TfClientId clientId = 0;
-        BOOL activated = SUCCEEDED(threadMgr->Activate(&clientId));
-        ITfCompartmentMgr *compartments = NULL;
-        if (SUCCEEDED(threadMgr->GetGlobalCompartment(&compartments))
-            && compartments != NULL) {
-            ITfCompartment *compartment = NULL;
-            if (SUCCEEDED(compartments->GetCompartment(
-                    kCompartmentConversion,
-                    &compartment)) && compartment != NULL) {
-                VARIANT value;
-                VariantInit(&value);
-                if (SUCCEEDED(compartment->GetValue(&value))
-                    && value.vt == VT_I4) {
-                    gTsfConv = (LONG)value.lVal;
-                    if (native < 0)
-                        native = (value.lVal & 0x1) ? 1 : 0;
-                }
-                VariantClear(&value);
-                compartment->Release();
-            }
-            compartments->Release();
-        }
-        if (activated)
-            threadMgr->Deactivate();
-        threadMgr->Release();
+    AccessTsfCompartments(FALSE, FALSE);
+
+    if (native < 0 && gTsfConv >= 0)
+        native = (gTsfConv & 0x1) ? 1 : 0;
+    if (native > 0) {
+        LONG open = gTsfOpen >= 0 ? gTsfOpen : gImmOpen;
+        if (open == 0)
+            native = 0;     /* a closed IME types plain ASCII */
     }
 
-    return native > 0 ? 1 : 0;
+    return native;
 }
 
 static LONG EnsureChineseMode(HWND hwnd)
 {
-    HWND focus = (hwnd != NULL) ? hwnd : GetFocus();
+    HWND focus = ResolveFocus(hwnd);
     LONG native = 0;
 
     gImmConv = -1;
     gTsfConv = -1;
     gImmOpen = -1;
+    gTsfOpen = -1;
 
+    /* Classic IMM + WM_IME_CONTROL: Microsoft Pinyin synchronizes its real
+     * CN/EN state through the default IME window / IMM context.  Setting
+     * IMC_SETOPENSTATUS and IMC_SETCONVERSIONMODE (NATIVE | SYMBOL = 0x401)
+     * idempotently forces Chinese mode without toggling an already-Chinese
+     * IME back to English. */
     if (focus != NULL) {
         HIMC imc = ImmGetContext(focus);
+        HWND imeWnd = ImmGetDefaultIMEWnd(focus);
         if (imc != NULL) {
             DWORD conversion = 0, sentence = 0;
-            gImmOpen = ImmGetOpenStatus(imc) ? 1 : 0;
-            ImmSetOpenStatus(imc, TRUE);
-            if (ImmGetConversionStatus(imc, &conversion, &sentence)) {
-                gImmConv = (LONG)conversion;
-                if (!(conversion & IME_CMODE_NATIVE))
-                    ImmSetConversionStatus(imc, conversion | IME_CMODE_NATIVE,
-                                           sentence);
-                if (ImmGetConversionStatus(imc, &conversion, &sentence)
-                    && (conversion & IME_CMODE_NATIVE))
-                    native = 1;
+            BOOL wasOpen = ImmGetOpenStatus(imc);
+            if (!wasOpen) {
+                ImmSetOpenStatus(imc, TRUE);
+                if (imeWnd != NULL)
+                    SendMessageW(imeWnd, WM_IME_CONTROL, IMC_SETOPENSTATUS, 1);
             }
+            if (ImmGetConversionStatus(imc, &conversion, &sentence)) {
+                if (!(conversion & IME_CMODE_NATIVE)) {
+                    DWORD want = conversion | IME_CMODE_NATIVE | IME_CMODE_SYMBOL;
+                    ImmSetConversionStatus(imc, want, sentence);
+                    if (imeWnd != NULL)
+                        SendMessageW(imeWnd, WM_IME_CONTROL,
+                                     IMC_SETCONVERSIONMODE, (LPARAM)want);
+                }
+                if (ImmGetConversionStatus(imc, &conversion, &sentence))
+                    gImmConv = (LONG)conversion;
+            }
+            gImmOpen = ImmGetOpenStatus(imc) ? 1 : 0;
+            if (gImmConv >= 0 && (gImmConv & IME_CMODE_NATIVE) && gImmOpen != 0)
+                native = 1;
             ImmReleaseContext(focus, imc);
+        } else if (imeWnd != NULL) {
+            SendMessageW(imeWnd, WM_IME_CONTROL, IMC_SETOPENSTATUS, 1);
+            SendMessageW(imeWnd, WM_IME_CONTROL, IMC_SETCONVERSIONMODE,
+                         (LPARAM)(IME_CMODE_NATIVE | IME_CMODE_SYMBOL));
         }
     }
 
-    ITfThreadMgr *threadMgr = NULL;
-    if (SUCCEEDED(CoCreateInstance(CLSID_TF_ThreadMgr, NULL,
-                                   CLSCTX_INPROC_SERVER, IID_ITfThreadMgr,
-                                   (void **)&threadMgr)) && threadMgr != NULL) {
-        TfClientId clientId = 0;
-        BOOL activated = SUCCEEDED(threadMgr->Activate(&clientId));
-        ITfCompartmentMgr *compartments = NULL;
-        if (SUCCEEDED(threadMgr->GetGlobalCompartment(&compartments))
-            && compartments != NULL) {
-            ITfCompartment *compartment = NULL;
-            if (SUCCEEDED(compartments->GetCompartment(
-                    kCompartmentConversion,
-                    &compartment)) && compartment != NULL) {
-                VARIANT value;
-                VariantInit(&value);
-                if (SUCCEEDED(compartment->GetValue(&value))
-                    && value.vt == VT_I4 && (value.lVal & 0x1)) {
-                    gTsfConv = (LONG)value.lVal;
-                    native = 1;
-                } else if (value.vt == VT_I4) {
-                    gTsfConv = (LONG)value.lVal;
-                    value.lVal |= 0x1;
-                    if (SUCCEEDED(compartment->SetValue(clientId, &value)))
-                        native = 1;
-                }
-                VariantClear(&value);
-                compartment->Release();
-            }
-            compartments->Release();
-        }
-        if (activated)
-            threadMgr->Deactivate();
-        threadMgr->Release();
-    }
+    /* TSF compartments, for pure-TSF hosts that ignore their IMM context.
+     * Only trust TSF conversion to confirm native mode when IMM is
+     * unavailable: for Microsoft Pinyin the TSF conversion compartment stays
+     * 1 even in English mode. */
+    AccessTsfCompartments(TRUE, TRUE);
+    if (gImmConv < 0 && gTsfConv >= 0 && (gTsfConv & 0x1) && gTsfOpen != 0)
+        native = 1;
 
     return native;
 }
@@ -431,17 +517,18 @@ static void Serve(ImeShared *sh)
         mgr->Release();
     }
 
-    sh->ensureMode = 0;
+    sh->ensureMode = -1;
     if (sh->verb == IME_VERB_PROBE)
-        sh->ensureMode = ProbeImeMode(sh->target);
+        sh->ensureMode = IsMicrosoftPinyin(sh) ? ProbeImeMode(sh->target) : -1;
     else if (sh->verb == IME_VERB_ENSURE)
-        sh->ensureMode = EnsureChineseMode(sh->target);
-    else if (sh->verb == IME_VERB_TIP && (sh->langid & 0x03ff) == 0x0004
+        sh->ensureMode = IsMicrosoftPinyin(sh) ? EnsureChineseMode(sh->target) : -1;
+    else if (sh->verb == IME_VERB_TIP && IsMicrosoftPinyin(sh)
              && (hr == S_OK || hr == S_FALSE))
         sh->ensureMode = EnsureChineseMode(sh->target);
     sh->immConv = gImmConv;
     sh->tsfConv = gTsfConv;
-    sh->pad = gImmOpen;
+    sh->immOpen = gImmOpen;
+    sh->tsfOpen = gTsfOpen;
 
     if (co == S_OK || co == S_FALSE)
         CoUninitialize();
@@ -675,7 +762,8 @@ static LONG ReadResult(const ImeShared *sh, ImeResult *out)
         out->ensureMode = sh->ensureMode;
         out->imeConv = sh->immConv;
         out->tsfConv = sh->tsfConv;
-        out->reserved = sh->pad;
+        out->immOpen = sh->immOpen;
+        out->tsfOpen = sh->tsfOpen;
     }
     return 0;
 }

@@ -72,8 +72,9 @@ class ImeHook {
             return false
         ; ImeResult: status (0), hr (4), activeType (8), activeLangid (12),
         ; activeHkl (16), activeClsid (24), activeProfile (40),
-        ; ensureMode (56), imeConv (60), tsfConv (64); 72 bytes on x64.
-        this.res := Buffer(72, 0)
+        ; ensureMode (56), imeConv (60), tsfConv (64), immOpen (68),
+        ; tsfOpen (72); 80 bytes on x64.
+        this.res := Buffer(80, 0)
         return true
     }
 
@@ -84,7 +85,8 @@ class ImeHook {
         if !this.Init()
             return { status: -100, hr: 0, activeType: -1, activeLangid: 0
                    , activeHkl: 0, activeClsid: "", activeProfile: ""
-                   , ensureMode: 0, imeConv: -1, tsfConv: -1, reserved: -1 }
+                   , ensureMode: 0, imeConv: -1, tsfConv: -1
+                   , immOpen: -1, tsfOpen: -1 }
         clsidBuf := clsid != "" ? GuidBuf(clsid) : 0
         profileBuf := profile != "" ? GuidBuf(profile) : 0
         if this.pApplyEx {
@@ -111,7 +113,8 @@ class ImeHook {
             ensureMode: NumGet(this.res, 56, "Int"),
             imeConv: NumGet(this.res, 60, "Int"),
             tsfConv: NumGet(this.res, 64, "Int"),
-            reserved: NumGet(this.res, 68, "Int")
+            immOpen: NumGet(this.res, 68, "Int"),
+            tsfOpen: NumGet(this.res, 72, "Int")
         }
     }
 }
@@ -679,14 +682,12 @@ ActivateTip(langid, clsid, profile) {
     return hr
 }
 
-; Re-assert native (Chinese) input mode from inside the focused window's own
-; thread. Microsoft Pinyin restores its previous alphanumeric state right after
-; activation, so this is called a few times with growing delays.
 ; Re-assert Chinese input mode from inside the focused window's own thread.
-; Microsoft Pinyin both remembers an alphanumeric (English) state and can be
-; left with the IME itself closed, so the state is probed first and only a
-; wrong state is corrected. This avoids the visible "Chinese, then English"
-; flip caused by blindly rewriting the mode after activation.
+; Microsoft Pinyin remembers its per-thread CN/EN state across an input-method
+; switch and restores it asynchronously shortly after ActivateProfile returns.
+; Running IME_VERB_ENSURE after a short delay writes IMM + WM_IME_CONTROL
+; (NATIVE|SYMBOL = 0x401) and TSF compartments idempotently, so an English
+; session flips back to Chinese while an already-Chinese session stays intact.
 EnsureChineseImeMode(hwnd) {
     if !hwnd
         return
@@ -696,37 +697,31 @@ EnsureChineseImeMode(hwnd) {
         return
     }
 
-    r := ImeHook.Apply(hwnd, IME_VERB_PROBE, 0x0804, "", "", 80)
-    if (r.status != 0)
-        return
-    if (r.ensureMode && r.reserved = 1)
+    r := ImeHook.Apply(hwnd, IME_VERB_ENSURE, 0x0804, "", "", 80)
+    Log(Format("ensure chinese: status={} native={} imm={} tsf={} immOpen={} tsfOpen={}"
+        , r.status, r.ensureMode, r.imeConv, r.tsfConv, r.immOpen, r.tsfOpen))
+    if (r.status != 0 || r.ensureMode < 0 || r.ensureMode = 1)
         return
 
-    if (r.reserved = 0) {
-        ; IME is closed: Ctrl+Space is the Windows-wide open/close toggle.
+    ; Fallback when IMM/WM_IME_CONTROL could not switch the host directly.
+    open := (r.immOpen != 0 || r.tsfOpen != 0)
+    if (!open) {
         Send "{Blind}^{Space}"
         Sleep 90
         r := ImeHook.Apply(hwnd, IME_VERB_PROBE, 0x0804, "", "", 80)
+        if (r.status != 0 || r.ensureMode != 0)
+            return
     }
-    if (r.status = 0 && r.reserved = 1 && !r.ensureMode) {
-        ; Open but still alphanumeric (English): try the direct TSF/IMM switch
-        ; first, then fall back to tapping the CN/EN key.
-        r := ImeHook.Apply(hwnd, IME_VERB_ENSURE, 0x0804, "", "", 80)
-        if (!r.ensureMode) {
-            Send "{Blind}{LShift down}{LShift up}"
-            Sleep 70
-            r := ImeHook.Apply(hwnd, IME_VERB_PROBE, 0x0804, "", "", 80)
-        }
-    }
-    Log(Format("ensure chinese: status={} native={} imm={} tsf={} open={}"
-        , r.status, r.ensureMode, r.imeConv, r.tsfConv, r.reserved))
+    Log("  fallback: tapping LShift")
+    Send "{LShift down}{LShift up}"
 }
 
 ScheduleChineseImeMode(hwnd) {
     if !hwnd
         return
-    for delay in [60, 300, 900]
-        SetTimer(() => EnsureChineseImeMode(hwnd), -delay)
+    ; Single pass: 350ms is enough for Microsoft Pinyin to finish restoring its
+    ; per-thread state after ActivateProfile so IME_VERB_ENSURE wins the race.
+    SetTimer(() => EnsureChineseImeMode(hwnd), -350)
 }
 
 ; Currently active keyboard profile, for diagnostics and tests.

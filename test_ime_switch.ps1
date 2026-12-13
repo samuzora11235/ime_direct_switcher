@@ -93,7 +93,7 @@ public static class ImeTest {
         public int status, hr, activeType, activeLangid;
         public IntPtr activeHkl;
         public Guid activeClsid, activeProfile;
-        public int ensureMode, imeConv, tsfConv, reserved;
+        public int ensureMode, imeConv, tsfConv, immOpen, tsfOpen;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -202,6 +202,14 @@ public static class ImeTest {
         uint pid;
         uint tid = GetWindowThreadProcessId(h, out pid);
         return (ushort)(GetKeyboardLayout(tid).ToInt64() & 0xFFFF);
+    }
+
+    public static int ForegroundProcessId() {
+        IntPtr h = GetForegroundWindow();
+        if (h == IntPtr.Zero) return 0;
+        uint pid;
+        GetWindowThreadProcessId(h, out pid);
+        return (int)pid;
     }
 
     public static string PressAndWatch(ushort digitVk, int watchMs) {
@@ -575,9 +583,12 @@ Start-Sleep -Milliseconds 1000
 if (-not (Focus-Notepad $notepad)) {
     Write-Host "WARNING: could not bring Notepad to the foreground; interactive results may be meaningless." -ForegroundColor Yellow
 }
+$script:ProbeTargetPid = $notepad.Id
 Start-Sleep -Milliseconds 400
 
 function Clear-Text {
+    [ImeTest]::Key(0x1B, $false); [ImeTest]::Key(0x1B, $true)   # Esc cancels any active IME composition
+    Start-Sleep -Milliseconds 60
     [ImeTest]::Combo(0x11, 0x41)   # Ctrl+A
     Start-Sleep -Milliseconds 120
     [ImeTest]::Key(0x2E, $false); [ImeTest]::Key(0x2E, $true)
@@ -585,20 +596,41 @@ function Clear-Text {
 }
 
 function Read-Text {
+    $sentinel = "__IME_PROBE_EMPTY__"
+    Set-Clipboard -Value $sentinel
     [ImeTest]::Combo(0x11, 0x41)
     Start-Sleep -Milliseconds 120
     [ImeTest]::Combo(0x11, 0x43)   # Ctrl+C
     Start-Sleep -Milliseconds 300
-    return (Get-Clipboard -Raw -ErrorAction SilentlyContinue)
+    $clip = Get-Clipboard -Raw -ErrorAction SilentlyContinue
+    if ($clip -eq $sentinel) { return "" }
+    return $clip
 }
 
 function Type-Probe([string]$word) {
+    # Never type into whatever window happens to be in front: the workstation
+    # may be in use. Only the test's own Notepad window is a valid target.
+    if ($script:ProbeTargetPid -and ([ImeTest]::ForegroundProcessId() -ne $script:ProbeTargetPid)) {
+        [void](Focus-Notepad (Get-Process -Id $script:ProbeTargetPid -ErrorAction SilentlyContinue))
+        if ([ImeTest]::ForegroundProcessId() -ne $script:ProbeTargetPid) {
+            Write-Host "  SKIP typing: the test Notepad is not in the foreground" -ForegroundColor Yellow
+            return "<not-foreground>"
+        }
+    }
     Clear-Text
     [ImeTest]::TypeWord($word)
     Start-Sleep -Milliseconds 250
     [ImeTest]::Key(0x20, $false); [ImeTest]::Key(0x20, $true)   # commit first candidate
     Start-Sleep -Milliseconds 450
     $text = Read-Text
+    if ([string]::IsNullOrEmpty($text)) {
+        # Double Pinyin (e.g. Microsoft Pinyin Xiaohe) splits "nihao" into
+        # "ni ha" + "o", so the first Space only selects the first phrase and
+        # leaves the remainder in composition until a second Space commits it.
+        [ImeTest]::Key(0x20, $false); [ImeTest]::Key(0x20, $true)
+        Start-Sleep -Milliseconds 350
+        $text = Read-Text
+    }
     Clear-Text
     return $text
 }
@@ -639,6 +671,7 @@ function Start-FreshNotepad {
     Start-Sleep -Milliseconds 1000
     [void](Focus-Notepad $np)
     Start-Sleep -Milliseconds 400
+    $script:ProbeTargetPid = $np.Id
     return $np
 }
 
@@ -777,7 +810,11 @@ try {
 if (-not $KeepOpen) {
     if ($notepad -and -not $notepad.HasExited) { $notepad | Stop-Process -Force -ErrorAction SilentlyContinue }
     Stop-TestScript $ahkProc
-    Remove-Item $logFile -ErrorAction SilentlyContinue
+    if ($failures.Count -eq 0) {
+        Remove-Item $logFile -ErrorAction SilentlyContinue
+    } else {
+        Write-Host ("  switcher log kept at " + $logFile) -ForegroundColor Yellow
+    }
 }
 
 Write-Host ""
