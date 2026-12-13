@@ -243,10 +243,14 @@ SwitchTip(slotNum, slot) {
     Log(Format("slot {1} ({2}): dll status={3} hr=0x{4:08X} active={5} {6}ms"
         , slotNum, slot.label, r.status, r.hr & 0xFFFFFFFF, r.activeProfile, elapsed))
     if ok {
+        if ((slot.langid & 0x03FF) = 0x0004)
+            ScheduleChineseImeMode(target)
         ShowToast("Win+" slotNum ": " slot.label)
         return
     }
     Log(Format("slot {1} ({2}): falling back to worker", slotNum, slot.label))
+    if ((slot.langid & 0x03FF) = 0x0004)
+        ScheduleChineseImeMode(target)
     RunWorker(Format("tip 0x{:04X} {} {}", slot.langid, slot.clsid, slot.profile))
 }
 

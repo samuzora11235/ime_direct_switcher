@@ -39,6 +39,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <imm.h>
+#include <msctf.h>
 #include <sddl.h>
 #include <msctf.h>
 #include <string.h>
@@ -287,15 +288,55 @@ static void Serve(ImeShared *sh)
         mgr->Release();
     }
 
-    /* Activating a Chinese TSF profile can leave its conversion context in
-     * alphanumeric mode. Open it in the focused window after activation. */
+    /* Set TSF's keyboard compartments in the target thread. IMM compatibility
+     * calls alone are ignored by some modern TSF input methods. */
     if (sh->verb == IME_VERB_TIP && (sh->langid & 0x03ff) == 0x0004
         && (hr == S_OK || hr == S_FALSE)) {
+        ITfThreadMgr *threadMgr = NULL;
+        TfClientId clientId = 0;
+        if (SUCCEEDED(CoCreateInstance(CLSID_TF_ThreadMgr, NULL,
+                                       CLSCTX_INPROC_SERVER, IID_ITfThreadMgr,
+                                       (void **)&threadMgr)) && threadMgr != NULL) {
+            if (SUCCEEDED(threadMgr->Activate(&clientId))) {
+                ITfCompartmentMgr *compartments = NULL;
+                if (SUCCEEDED(threadMgr->GetGlobalCompartment(&compartments))
+                    && compartments != NULL) {
+                    const GUID openClose = {0x58273aad, 0x01bb, 0x4164,
+                        {0x95, 0xc6, 0x75, 0x5b, 0xa0, 0xb5, 0x16, 0x2d}};
+                    const GUID inputMode = {0xccf05dd8, 0x4a87, 0x11d7,
+                        {0xa6, 0xe2, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c}};
+                    const GUID *ids[] = {&openClose, &inputMode};
+                    const LONG values[] = {1, 0x0001};
+                    for (int i = 0; i < 2; ++i) {
+                        ITfCompartment *compartment = NULL;
+                        if (SUCCEEDED(compartments->GetCompartment(*ids[i],
+                                                                    &compartment))
+                            && compartment != NULL) {
+                            VARIANT value;
+                            VariantInit(&value);
+                            value.vt = VT_I4;
+                            value.lVal = values[i];
+                            compartment->SetValue(clientId, &value);
+                            VariantClear(&value);
+                            compartment->Release();
+                        }
+                    }
+                    compartments->Release();
+                }
+                threadMgr->Deactivate();
+            }
+            threadMgr->Release();
+        }
+
         HWND focus = GetFocus();
         if (focus != NULL) {
             HIMC imc = ImmGetContext(focus);
             if (imc != NULL) {
                 ImmSetOpenStatus(imc, TRUE);
+                DWORD conversion = 0, sentence = 0;
+                if (ImmGetConversionStatus(imc, &conversion, &sentence))
+                    ImmSetConversionStatus(imc, conversion | IME_CMODE_NATIVE,
+                                           sentence);
                 ImmReleaseContext(focus, imc);
             }
         }

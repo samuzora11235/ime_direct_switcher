@@ -674,16 +674,32 @@ ActivateTip(langid, clsid, profile) {
 }
 
 ; Open/close the IME associated with the current foreground focus window.
-SetFocusedImeOpenStatus(open := true) {
-    hwnd := FocusWindow()
+SetFocusedImeOpenStatus(open := true, hwnd := 0) {
+    if !hwnd
+        hwnd := FocusWindow()
     if !hwnd
         return false
     imc := DllCall("imm32\ImmGetContext", "Ptr", hwnd, "Ptr")
     if !imc
         return false
     result := DllCall("imm32\ImmSetOpenStatus", "Ptr", imc, "Int", open, "Int")
+    if open {
+        conversion := 0
+        sentence := 0
+        if DllCall("imm32\ImmGetConversionStatus", "Ptr", imc, "UInt*", &conversion, "UInt*", &sentence, "Int")
+            DllCall("imm32\ImmSetConversionStatus", "Ptr", imc, "UInt", conversion | 0x0001, "UInt", sentence, "Int")
+    }
     DllCall("imm32\ImmReleaseContext", "Ptr", hwnd, "Ptr", imc, "Int")
     return result != 0
+}
+
+; IMEs may reset the conversion mode just after ActivateProfile. Re-assert
+; native (Chinese) conversion briefly after switching, in the same target HWND.
+ScheduleChineseImeMode(hwnd) {
+    if !hwnd
+        return
+    for delay in [40, 150, 400]
+        SetTimer(() => SetFocusedImeOpenStatus(true, hwnd), -delay)
 }
 
 ; Currently active keyboard profile, for diagnostics and tests.
