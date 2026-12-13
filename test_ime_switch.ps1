@@ -105,6 +105,9 @@ public static class ImeTest {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
     [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint t);
+    [DllImport("imm32.dll")] static extern IntPtr ImmGetContext(IntPtr h);
+    [DllImport("imm32.dll")] static extern bool ImmGetOpenStatus(IntPtr c);
+    [DllImport("imm32.dll")] static extern bool ImmReleaseContext(IntPtr h, IntPtr c);
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr SendMessageTimeoutW(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr res);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
@@ -223,6 +226,13 @@ public static class ImeTest {
         int status = apply(hwnd, 3, 0x0804, ref c, ref p, 400, ref res);
         if (status != 0) return "status=" + status;
         return res.activeProfile.ToString().ToUpper();
+    }
+
+    public static bool ImeIsOpen(IntPtr hwnd) {
+        IntPtr context = ImmGetContext(hwnd);
+        if (context == IntPtr.Zero) return false;
+        try { return ImmGetOpenStatus(context); }
+        finally { ImmReleaseContext(hwnd, context); }
     }
 
     public static bool HasModule(int pid, string name) {
@@ -655,6 +665,7 @@ Assert ($pinyinActive -eq $PinyinProfile) "Win+2 activates Microsoft Pinyin in t
 Assert ($jpActive -eq $GoogleJpProfile) "Win+4 activates Google Japanese Input in the target process"
 Assert ($weaselActive -eq $WeaselProfile) "Win+3 activates Weasel in the target process"
 Assert ($pinyinActive -ne $weaselActive) "the two Chinese hotkeys really select different input methods"
+Assert ([ImeTest]::ImeIsOpen($fg)) "Chinese TSF activation leaves the target IME in Chinese input mode"
 
 $weaselLoaded = [ImeTest]::HasModule($npTip.Id, "weasel.dll")
 $weaselText = Type-Probe-Chinese "nihao"

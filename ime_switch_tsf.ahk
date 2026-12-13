@@ -666,9 +666,24 @@ ActivateTip(langid, clsid, profile) {
         , "Ptr", 0
         , "UInt", ACTIVATE_FLAGS
         , "Int")
+    if ((langid & 0x03FF) = 0x0004 && (hr = 0 || hr = 1))
+        SetFocusedImeOpenStatus(true)
     if hr != 0 && hr != 1
         TrayTip("ActivateTip failed: 0x" Format("{:08X}", hr & 0xFFFFFFFF), "IME switch", 3)
     return hr
+}
+
+; Open/close the IME associated with the current foreground focus window.
+SetFocusedImeOpenStatus(open := true) {
+    hwnd := FocusWindow()
+    if !hwnd
+        return false
+    imc := DllCall("imm32\ImmGetContext", "Ptr", hwnd, "Ptr")
+    if !imc
+        return false
+    result := DllCall("imm32\ImmSetOpenStatus", "Ptr", imc, "Int", open, "Int")
+    DllCall("imm32\ImmReleaseContext", "Ptr", hwnd, "Ptr", imc, "Int")
+    return result != 0
 }
 
 ; Currently active keyboard profile, for diagnostics and tests.

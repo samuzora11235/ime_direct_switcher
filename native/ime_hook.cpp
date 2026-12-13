@@ -38,6 +38,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <imm.h>
 #include <sddl.h>
 #include <msctf.h>
 #include <string.h>
@@ -284,6 +285,20 @@ static void Serve(ImeShared *sh)
             hr = S_OK;
         FillActive(mgr, sh);
         mgr->Release();
+    }
+
+    /* Activating a Chinese TSF profile can leave its conversion context in
+     * alphanumeric mode. Open it in the focused window after activation. */
+    if (sh->verb == IME_VERB_TIP && (sh->langid & 0x03ff) == 0x0004
+        && (hr == S_OK || hr == S_FALSE)) {
+        HWND focus = GetFocus();
+        if (focus != NULL) {
+            HIMC imc = ImmGetContext(focus);
+            if (imc != NULL) {
+                ImmSetOpenStatus(imc, TRUE);
+                ImmReleaseContext(focus, imc);
+            }
+        }
     }
 
     if (co == S_OK || co == S_FALSE)

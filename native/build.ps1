@@ -21,7 +21,7 @@ $flags = @("-shared", "-O2", "-Wall", "-Wextra")
 if ($Strip) { $flags += "-s" }
 
 & $Gxx @flags -o $dll $src `
-    -lole32 -loleaut32 -luuid -ladvapi32 -static-libgcc -static-libstdc++ 2>&1 |
+    -lole32 -loleaut32 -luuid -ladvapi32 -limm32 -static-libgcc -static-libstdc++ 2>&1 |
     ForEach-Object { $_ }
 
 if ($LASTEXITCODE -ne 0) { throw "build failed with exit code $LASTEXITCODE" }
