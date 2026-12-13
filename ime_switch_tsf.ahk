@@ -682,20 +682,66 @@ ActivateTip(langid, clsid, profile) {
     return hr
 }
 
-; Re-assert Chinese input mode from inside the focused window's own thread.
-; Microsoft Pinyin remembers its per-thread CN/EN state across an input-method
-; switch and restores it asynchronously shortly after ActivateProfile returns.
-; Running IME_VERB_ENSURE after a short delay writes IMM + WM_IME_CONTROL
-; (NATIVE|SYMBOL = 0x401) and TSF compartments idempotently, so an English
-; session flips back to Chinese while an already-Chinese session stays intact.
-EnsureChineseImeMode(hwnd) {
+; Direct WM_IME_CONTROL helpers (SMTO_ABORTIFHUNG, bounded 20ms timeout).
+; Much faster (<2ms) than a DLL hook injection and requires no keystrokes, so
+; it can run immediately even while the Win key is still held down.
+ImeControlSend(imeWnd, cmd, val := 0, timeoutMs := 20) {
+    res := 0
+    ok := DllCall("SendMessageTimeoutW"
+        , "Ptr", imeWnd, "UInt", 0x0283, "Ptr", cmd, "Ptr", val
+        , "UInt", 0x0002, "UInt", timeoutMs, "Ptr*", &res, "Ptr")
+    return { ok: ok != 0, val: res }
+}
+
+; Ensure Chinese open + NATIVE|SYMBOL (0x401) directly via the default IME window.
+; Returns true if confirmed Chinese (or fixed to Chinese), false if unavailable/failed.
+EnsureChineseImeFast(hwnd) {
+    if !hwnd
+        return false
+    imeWnd := DllCall("imm32\ImmGetDefaultIMEWnd", "Ptr", hwnd, "Ptr")
+    if !imeWnd
+        return false
+    rOpen := ImeControlSend(imeWnd, 0x0005, 0)      ; IMC_GETOPENSTATUS
+    if (rOpen.ok && rOpen.val = 0)
+        ImeControlSend(imeWnd, 0x0006, 1)           ; IMC_SETOPENSTATUS = 1
+    rConv := ImeControlSend(imeWnd, 0x0001, 0)      ; IMC_GETCONVERSIONMODE
+    if !rConv.ok
+        return false
+    if !(rConv.val & 1) {
+        want := rConv.val | 0x0401                  ; IME_CMODE_NATIVE | IME_CMODE_SYMBOL
+        ImeControlSend(imeWnd, 0x0002, want)        ; IMC_SETCONVERSIONMODE
+        rConv := ImeControlSend(imeWnd, 0x0001, 0)
+    }
+    return (rConv.ok && (rConv.val & 1) != 0)
+}
+
+; Reset Microsoft Pinyin back to Chinese mode *before* switching away from a
+; Chinese layout.  Microsoft Pinyin snapshots its per-thread CN/EN state on
+; deactivation; resetting it here (<2ms) makes the next Win+2 wake up directly
+; in Chinese mode with 0ms post-switch delay.
+ResetChineseImeBeforeLeave(hwnd) {
     if !hwnd
         return
-    ; Never fire while the Win key of the Win+X chord is still held.
-    if (GetKeyState("LWin", "P") || GetKeyState("RWin", "P")) {
-        SetTimer(() => EnsureChineseImeMode(hwnd), -150)
+    if ((CurrentThreadLangId() & 0x03FF) != 0x0004)
         return
-    }
+    EnsureChineseImeFast(hwnd)
+}
+
+; Fast 15ms post-switch pass: catches Microsoft Pinyin's ~5-8ms asynchronous
+; English-mode restoration if the user previously left it outside our hotkeys.
+EnsureChineseImeFastPass(hwnd) {
+    if !hwnd || ((CurrentThreadLangId() & 0x03FF) != 0x0004)
+        return
+    EnsureChineseImeFast(hwnd)
+}
+
+; 80ms safety fallback: runs full in-thread IME_VERB_ENSURE (plus Ctrl+Space /
+; Shift fallback) only if the fast WM_IME_CONTROL pass did not confirm Chinese.
+EnsureChineseImeMode(hwnd) {
+    if !hwnd || ((CurrentThreadLangId() & 0x03FF) != 0x0004)
+        return
+    if EnsureChineseImeFast(hwnd)
+        return
 
     r := ImeHook.Apply(hwnd, IME_VERB_ENSURE, 0x0804, "", "", 80)
     Log(Format("ensure chinese: status={} native={} imm={} tsf={} immOpen={} tsfOpen={}"
@@ -703,7 +749,11 @@ EnsureChineseImeMode(hwnd) {
     if (r.status != 0 || r.ensureMode < 0 || r.ensureMode = 1)
         return
 
-    ; Fallback when IMM/WM_IME_CONTROL could not switch the host directly.
+    ; Synthetic key fallback: wait until Win key is released so we never send Win+Shift.
+    if (GetKeyState("LWin", "P") || GetKeyState("RWin", "P")) {
+        SetTimer(EnsureChineseImeMode.Bind(hwnd), -50)
+        return
+    }
     open := (r.immOpen != 0 || r.tsfOpen != 0)
     if (!open) {
         Send "{Blind}^{Space}"
@@ -719,9 +769,11 @@ EnsureChineseImeMode(hwnd) {
 ScheduleChineseImeMode(hwnd) {
     if !hwnd
         return
-    ; Single pass: 350ms is enough for Microsoft Pinyin to finish restoring its
-    ; per-thread state after ActivateProfile so IME_VERB_ENSURE wins the race.
-    SetTimer(() => EnsureChineseImeMode(hwnd), -350)
+    ; Two distinct function objects so AHK SetTimer does not deduplicate them:
+    ;   15ms -> fast <2ms WM_IME_CONTROL pass (no DLL hook, no Win-key wait)
+    ;   80ms -> safety fallback for slow apps or pure-TSF hosts
+    SetTimer(EnsureChineseImeFastPass.Bind(hwnd), -15)
+    SetTimer(EnsureChineseImeMode.Bind(hwnd), -80)
 }
 
 ; Currently active keyboard profile, for diagnostics and tests.

@@ -179,6 +179,7 @@ RequestLayout(gen, slotNum, slot) {
     target := FocusWindow()
     if !target
         return
+    ResetChineseImeBeforeLeave(target)
     PostMessage(0x0050, 0, hkl, , "ahk_id " target)
     ShowToast("Win+" slotNum ": " slot.label)
     gVerifyTimer := VerifyLayout.Bind(gen, slotNum, slot, hkl)
@@ -216,6 +217,7 @@ SwitchLayoutFast(slotNum, slot) {
     target := FocusWindow()
     if !target
         return
+    ResetChineseImeBeforeLeave(target)
     t0 := A_TickCount
     r := ImeHook.Apply(target, IME_VERB_LAYOUT, slot.langid, "", "", gConfig.fastTimeoutMs, slot.klid)
     elapsed := A_TickCount - t0
@@ -236,6 +238,8 @@ SwitchTip(slotNum, slot) {
     target := FocusWindow()
     if !target
         return
+    if ((slot.langid & 0x03FF) != 0x0004)
+        ResetChineseImeBeforeLeave(target)
     t0 := A_TickCount
     r := ImeHook.Apply(target, IME_VERB_TIP, slot.langid, slot.clsid, slot.profile, gConfig.fastTimeoutMs)
     elapsed := A_TickCount - t0
